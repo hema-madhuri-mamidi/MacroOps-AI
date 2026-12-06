@@ -34,3 +34,20 @@ build/
 
 # Local archives / backups
 *.zip
+# Python virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment variables
+.env
+
+# Local operational database
+data/operational/
+.env
+.venv/
+__pycache__/
+*.py[cod]
+data/operational/
