@@ -26,6 +26,9 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Legend,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -35,6 +38,7 @@ import {
   askSopAssistant,
   getExceptions,
   getKpis,
+  getSlaOrders,
   getSlaSummary,
   getStores,
 } from './api'
@@ -107,61 +111,225 @@ function StatusPill({ status }) {
   return <span className={`status-pill ${className}`}>{value}</span>
 }
 
-function Overview({ kpis, sla, exceptions, stores, onNavigate }) {
-  const slaChartData = [
-    { name: 'On time', value: sla?.on_time_delivered ?? 0 },
-    { name: 'Late', value: sla?.delivered_late ?? 0 },
-    { name: 'Active', value: sla?.active_orders ?? 0 },
-  ]
+function buildExceptionChartData(exceptions) {
+  const categories = new Map()
+  const statusSet = new Set()
 
-  
+  exceptions.forEach((item) => {
+    const category = String(item.category || 'Uncategorized')
+    const status = String(item.status || 'Not recorded')
+    const counts = categories.get(category) || new Map()
+
+    counts.set(status, (counts.get(status) || 0) + 1)
+    categories.set(category, counts)
+    statusSet.add(status)
+  })
+
+  const statuses = [...statusSet].sort((a, b) => a.localeCompare(b))
+  const data = [...categories.entries()]
+    .map(([category, counts]) => {
+      const row = { category }
+      statuses.forEach((status) => {
+        row[status] = counts.get(status) || 0
+      })
+      return row
+    })
+    .sort((a, b) => {
+      const count = (row) => statuses.reduce((sum, status) => sum + row[status], 0)
+      return count(b) - count(a)
+    })
+
+  return { data, statuses }
+}
+
+function buildOrderStatusData(orders, expectedTotal) {
+  if (
+    !Array.isArray(orders) ||
+    !Number.isInteger(expectedTotal) ||
+    expectedTotal < 0 ||
+    orders.length !== expectedTotal
+  ) {
+    return null
+  }
+
+  const orderIds = new Set()
+  const statusCounts = new Map()
+
+  for (const order of orders) {
+    const orderId = typeof order?.order_id === 'string' ? order.order_id.trim() : ''
+    const status = typeof order?.order_status === 'string' ? order.order_status.trim() : ''
+
+    if (!orderId || !status || orderIds.has(orderId)) return null
+
+    orderIds.add(orderId)
+    statusCounts.set(status, (statusCounts.get(status) || 0) + 1)
+  }
+
+  const colors = {
+    delivered: '#20B8A6',
+    'in progress': '#5688C7',
+    cancelled: '#E76F79',
+    'delivery failed': '#F3A64A',
+  }
+
+  return [...statusCounts.entries()]
+    .map(([status, count], index) => ({
+      status,
+      count,
+      color: colors[status.toLowerCase()] || ['#20B8A6', '#7771E8', '#F3A64A', '#E76F79', '#5688C7'][index % 5],
+    }))
+    .sort((a, b) => b.count - a.count)
+}
+
+function getExceptionStatusColor(status, index) {
+  const normalized = status.toLowerCase()
+
+  if (normalized.includes('resolved') || normalized.includes('closed')) return '#20B8A6'
+  if (normalized.includes('pending') || normalized.includes('open')) return '#F3A64A'
+  if (normalized.includes('investigation') || normalized.includes('approv')) return '#7771E8'
+  if (normalized.includes('breach') || normalized.includes('reject') || normalized.includes('critical')) return '#E76F79'
+
+  return ['#20B8A6', '#7771E8', '#F3A64A', '#E76F79', '#5688C7'][index % 5]
+}
+
+function Overview({ kpis, sla, exceptions, stores, slaOrders, slaOrdersError, onNavigate }) {
+  const slaChartData = sla ? [
+    { name: 'On time', label: 'Delivered on time', value: sla.on_time_delivered ?? 0, color: '#20B8A6' },
+    { name: 'Late', label: 'Delivered late', value: sla.delivered_late ?? 0, color: '#E76F79' },
+    { name: 'Active', label: 'Active orders', value: sla.active_orders ?? 0, color: '#7771E8' },
+  ] : []
+  const orderStatusData = buildOrderStatusData(slaOrders, kpis?.total_orders)
+  const exceptionChart = buildExceptionChartData(exceptions)
+  const exceptionChartHeight = Math.max(300, exceptionChart.data.length * 42 + 68)
 
   return (
-    <>
-      <SectionHeading
-        eyebrow="OPERATIONS OVERVIEW"
-        title="Good day, Operations Team"
-        description="Monitor fulfillment activity, delivery performance and operational exceptions."
-        action={
-          <button className="outline-button" onClick={() => window.location.reload()}>
-            <RefreshCw size={15} /> Refresh
+    <div className="overview-page">
+      <header className="overview-hero">
+        <div className="overview-hero-copy">
+          <span className="overview-eyebrow">LAST-MILE OPERATIONS</span>
+          <h2>Operations command centre</h2>
+          <p>Fulfillment, delivery SLA and exception intelligence from your operational dataset.</p>
+        </div>
+        <div className="overview-hero-actions">
+          <span className="overview-dataset-badge"><Boxes size={15} /> Synthetic dataset</span>
+          <button className="overview-refresh" onClick={() => window.location.reload()} aria-label="Refresh dashboard data">
+            <RefreshCw size={15} /> Refresh data
           </button>
-        }
-      />
+        </div>
+      </header>
 
-      <div className="metric-grid">
+      <div className="metric-grid overview-metric-grid">
         <MetricCard title="Total Orders" value={number(kpis?.total_orders)} subtitle="Orders in dataset" icon={Package} />
         <MetricCard title="Delivered Orders" value={number(kpis?.delivered_orders)} subtitle="Successfully delivered" icon={CheckCircle2} tone="green" />
-        <MetricCard title="SLA At Risk" value={number(kpis?.sla_at_risk_orders)} subtitle="Orders flagged at risk" icon={AlertTriangle} tone="orange" />
+        <MetricCard title="SLA At Risk" value={number(kpis?.sla_at_risk_orders)} subtitle="Total orders flagged at risk" icon={AlertTriangle} tone="orange" />
         <MetricCard title="SLA Breached" value={number(kpis?.sla_breached_orders)} subtitle="Orders beyond SLA" icon={AlertCircle} tone="red" />
-        <MetricCard title="On-time Delivery" value={percent(kpis?.on_time_delivery_rate)} subtitle="Delivery performance" icon={Truck} tone="green" />
+        <MetricCard title="On-time Delivery" value={percent(kpis?.on_time_delivery_rate)} subtitle="Delivery performance" icon={Truck} tone="purple" />
         <MetricCard title="Unresolved Exceptions" value={number(kpis?.unresolved_exceptions)} subtitle="Require operational attention" icon={Activity} tone="orange" />
       </div>
 
-      <div className="dashboard-grid">
-        <section className="panel chart-panel">
+      <div className="overview-chart-grid">
+        <section className="panel overview-panel overview-order-status-panel">
+          <div className="panel-heading">
+            <div>
+              <h3>Order status mix</h3>
+              <p>Distribution across returned order records</p>
+            </div>
+            <span className="panel-icon overview-panel-icon teal"><Package size={18} /></span>
+          </div>
+          {orderStatusData?.length ? (
+            <div className="order-status-content">
+              <div className="order-status-donut">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Tooltip
+                      formatter={(value, name) => [`${number(value)} orders`, name]}
+                      contentStyle={{ border: '1px solid #e6ecf2', borderRadius: 10, boxShadow: '0 8px 24px rgba(24, 38, 59, 0.12)' }}
+                    />
+                    <Pie
+                      data={orderStatusData}
+                      dataKey="count"
+                      nameKey="status"
+                      innerRadius="66%"
+                      outerRadius="88%"
+                      paddingAngle={3}
+                      stroke="#fff"
+                      strokeWidth={3}
+                    >
+                      {orderStatusData.map((item) => (
+                        <Cell key={item.status} fill={item.color} />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="order-status-donut-label">
+                  <strong>{number(slaOrders.length)}</strong>
+                  <span>orders</span>
+                </div>
+              </div>
+              <ul className="order-status-legend">
+                {orderStatusData.map((item) => (
+                  <li key={item.status}>
+                    <i style={{ backgroundColor: item.color }} />
+                    <span>{item.status}</span>
+                    <strong>{number(item.count)}</strong>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div className="overview-chart-empty order-status-empty">
+              {slaOrdersError ? (
+                <>Order status data could not be loaded: {slaOrdersError}</>
+              ) : slaOrders === null ? (
+                'Loading order records…'
+              ) : orderStatusData === null ? (
+                'A complete order-status breakdown could not be verified from the returned records.'
+              ) : (
+                'No order records are available to chart.'
+              )}
+            </div>
+          )}
+        </section>
+
+        <section className="panel overview-panel overview-sla-panel">
           <div className="panel-heading">
             <div>
               <h3>SLA Delivery Summary</h3>
-              <p>Delivery counts from the SLA summary endpoint</p>
+              <p>Delivered on time, delivered late and currently active</p>
             </div>
-            <span className="panel-icon"><Clock3 size={18} /></span>
+            <span className="panel-icon overview-panel-icon teal"><Clock3 size={18} /></span>
           </div>
-          <div className="chart-area">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={slaChartData} margin={{ top: 12, right: 12, left: -18, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#edf0f4" />
-                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: '#778196', fontSize: 12 }} />
-                <YAxis axisLine={false} tickLine={false} tick={{ fill: '#778196', fontSize: 12 }} />
-                <Tooltip />
-                <Bar dataKey="value" name="Orders" radius={[6, 6, 0, 0]}>
-                  {slaChartData.map((entry, index) => (
-                    <Cell key={entry.name} fill={['#27866b', '#e49b43', '#6478d3'][index]} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          {slaChartData.length > 0 ? (
+            <>
+              <div className="chart-area overview-sla-chart">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={slaChartData} margin={{ top: 12, right: 16, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e9eef4" />
+                    <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: '#77869a', fontSize: 11 }} />
+                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#77869a', fontSize: 11 }} />
+                    <Tooltip
+                      cursor={{ fill: '#f2f6f9' }}
+                      labelFormatter={(label) => slaChartData.find((entry) => entry.name === label)?.label || label}
+                      formatter={(value) => [number(value), 'Orders']}
+                      contentStyle={{ border: '1px solid #e6ecf2', borderRadius: 10, boxShadow: '0 8px 24px rgba(24, 38, 59, 0.12)' }}
+                    />
+                    <Bar dataKey="value" name="Orders" radius={[7, 7, 2, 2]} maxBarSize={58}>
+                      {slaChartData.map((entry) => (
+                        <Cell key={entry.name} fill={entry.color} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="overview-chart-legend" aria-label="SLA chart legend">
+                {slaChartData.map((entry) => (
+                  <span key={entry.name}><i style={{ backgroundColor: entry.color }} />{entry.label}</span>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="overview-chart-empty">SLA summary data is unavailable.</div>
+          )}
           <div className="sla-summary-strip">
             <div><span>Compliance rate</span><strong>{percent(sla?.sla_compliance_rate)}</strong></div>
             <div><span>Active at risk</span><strong>{number(sla?.active_at_risk)}</strong></div>
@@ -169,73 +337,131 @@ function Overview({ kpis, sla, exceptions, stores, onNavigate }) {
           </div>
         </section>
 
-        <section className="panel">
+        <section className="panel overview-panel overview-exceptions-chart-panel">
           <div className="panel-heading">
             <div>
-              <h3>Operational Snapshot</h3>
-              <p>Processing and inventory indicators</p>
+              <h3>Exceptions by category</h3>
+              <p>Records grouped by category and current status</p>
             </div>
-            <span className="panel-icon"><Boxes size={18} /></span>
+            <span className="panel-icon overview-panel-icon violet"><AlertTriangle size={18} /></span>
           </div>
-          <div className="snapshot-list">
-            <div className="snapshot-item">
-              <span className="snapshot-symbol purple"><Package size={17} /></span>
-              <div><span>Avg. picking time</span><small>Minutes per order</small></div>
-              <strong>{kpis?.average_picking_time_minutes ?? '—'}</strong>
+          {exceptionChart.data.length > 0 ? (
+            <div className="overview-exception-chart" style={{ height: exceptionChartHeight }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={exceptionChart.data}
+                  layout="vertical"
+                  margin={{ top: 4, right: 18, left: 4, bottom: 4 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e9eef4" />
+                  <XAxis type="number" allowDecimals={false} axisLine={false} tickLine={false} tick={{ fill: '#77869a', fontSize: 11 }} />
+                  <YAxis type="category" dataKey="category" width={166} interval={0} axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 11 }} />
+                  <Tooltip
+                    cursor={{ fill: '#f2f6f9' }}
+                    formatter={(value, name) => [number(value), name]}
+                    contentStyle={{ border: '1px solid #e6ecf2', borderRadius: 10, boxShadow: '0 8px 24px rgba(24, 38, 59, 0.12)' }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 11, color: '#64748b', paddingTop: 8 }} />
+                  {exceptionChart.statuses.map((status, index) => (
+                    <Bar
+                      key={status}
+                      dataKey={status}
+                      name={status}
+                      stackId="exceptions"
+                      fill={getExceptionStatusColor(status, index)}
+                      radius={index === exceptionChart.statuses.length - 1 ? [0, 5, 5, 0] : 0}
+                      maxBarSize={25}
+                    />
+                  ))}
+                </BarChart>
+              </ResponsiveContainer>
             </div>
-            <div className="snapshot-item">
-              <span className="snapshot-symbol blue"><Boxes size={17} /></span>
-              <div><span>Avg. packing time</span><small>Minutes per order</small></div>
-              <strong>{kpis?.average_packing_time_minutes ?? '—'}</strong>
-            </div>
-            <div className="snapshot-item">
-              <span className="snapshot-symbol orange"><AlertTriangle size={17} /></span>
-              <div><span>Inventory mismatches</span><small>Recorded mismatches</small></div>
-              <strong>{number(kpis?.inventory_mismatch_count)}</strong>
-            </div>
-            <div className="snapshot-item">
-              <span className="snapshot-symbol green"><Activity size={17} /></span>
-              <div><span>Mismatch rate</span><small>Of inventory records</small></div>
-              <strong>{percent(kpis?.inventory_mismatch_rate)}</strong>
-            </div>
-          </div>
+          ) : (
+            <div className="overview-chart-empty">No exception records are available to chart.</div>
+          )}
         </section>
       </div>
 
-      <div className="dashboard-grid lower-grid">
-        <section className="panel">
+      <div className="overview-secondary-grid">
+        <section className="panel overview-panel overview-snapshot-panel">
           <div className="panel-heading">
-            <div><h3>Recent Exceptions</h3><p>Latest records returned by the backend</p></div>
+            <div>
+              <h3>Operational snapshot</h3>
+              <p>Processing and inventory indicators</p>
+            </div>
+            <span className="panel-icon overview-panel-icon blue"><Boxes size={18} /></span>
+          </div>
+          <div className="overview-snapshot-grid">
+            <article className="overview-snapshot-item teal">
+              <span className="overview-snapshot-icon"><Package size={17} /></span>
+              <span className="overview-snapshot-label">Avg. picking time</span>
+              <strong>{kpis?.average_picking_time_minutes ?? '—'}<small>min / order</small></strong>
+            </article>
+            <article className="overview-snapshot-item violet">
+              <span className="overview-snapshot-icon"><Boxes size={17} /></span>
+              <span className="overview-snapshot-label">Avg. packing time</span>
+              <strong>{kpis?.average_packing_time_minutes ?? '—'}<small>min / order</small></strong>
+            </article>
+            <article className="overview-snapshot-item amber">
+              <span className="overview-snapshot-icon"><AlertTriangle size={17} /></span>
+              <span className="overview-snapshot-label">Inventory mismatches</span>
+              <strong>{number(kpis?.inventory_mismatch_count)}<small>records</small></strong>
+            </article>
+            <article className="overview-snapshot-item blue">
+              <span className="overview-snapshot-icon"><Activity size={17} /></span>
+              <span className="overview-snapshot-label">Mismatch rate</span>
+              <strong>{percent(kpis?.inventory_mismatch_rate)}<small>of inventory</small></strong>
+            </article>
+          </div>
+        </section>
+
+        <section className="panel overview-panel overview-recent-panel">
+          <div className="panel-heading">
+            <div>
+              <h3>Recent exceptions</h3>
+              <p>Latest records · {exceptions.length.toLocaleString('en-IN')} total</p>
+            </div>
             <button className="text-button" onClick={() => onNavigate('exceptions')}>View all <ChevronRight size={15} /></button>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="overview-recent-table">
               <thead><tr><th>Exception ID</th><th>Category</th><th>Order</th><th>Status</th></tr></thead>
               <tbody>
                 {exceptions.slice(0, 5).map((item, index) => (
                   <tr key={item.exception_id || index}>
-                    <td className="strong-cell">{item.exception_id || '—'}</td>
-                    <td>{item.category || '—'}</td>
-                    <td>{item.order_id || '—'}</td>
-                    <td><StatusPill status={item.status} /></td>
+                    <td className="strong-cell" data-label="Exception">{item.exception_id || '—'}</td>
+                    <td data-label="Category">{item.category || '—'}</td>
+                    <td data-label="Order">{item.order_id || '—'}</td>
+                    <td data-label="Status"><StatusPill status={item.status} /></td>
                   </tr>
                 ))}
-                {exceptions.length === 0 && <tr><td colSpan="4" className="empty-cell">No exception records available.</td></tr>}
+                {exceptions.length === 0 && <tr className="overview-empty-row"><td colSpan="4" className="empty-cell">No exception records available.</td></tr>}
               </tbody>
             </table>
           </div>
         </section>
 
-        <section className="panel">
+        <section className="panel overview-panel overview-store-panel">
           <div className="panel-heading">
-            <div><h3>Store Network</h3><p>{stores.length} stores returned by the backend</p></div>
+            <div>
+              <h3>Store network</h3>
+              <p>{stores.length.toLocaleString('en-IN')} stores in the backend response</p>
+            </div>
             <button className="text-button" onClick={() => onNavigate('stores')}>View stores <ChevronRight size={15} /></button>
           </div>
           <div className="store-list">
             {stores.slice(0, 6).map((store, index) => (
               <div className="store-row" key={store.store_id || index}>
                 <span className="store-avatar"><Store size={16} /></span>
-                <div><strong>{store.store_name || store.name || store.store_id || `Store ${index + 1}`}</strong><small>{store.zone || store.pincode || 'Store location'}</small></div>
+                <div>
+                  <strong>{store.store_name || store.name || store.store_id || `Store ${index + 1}`}</strong>
+                  <small className="store-row-meta">
+                    {store.store_id && <span className="store-meta-id">ID {store.store_id}</span>}
+                    {store.zone && <span className="store-meta-zone">{store.zone}</span>}
+                    {store.pincode && <span className="store-meta-pincode">PIN {store.pincode}</span>}
+                    {!store.store_id && !store.zone && !store.pincode && 'Store location'}
+                  </small>
+                </div>
                 <StatusPill status={store.status || 'Active'} />
               </div>
             ))}
@@ -243,7 +469,7 @@ function Overview({ kpis, sla, exceptions, stores, onNavigate }) {
           </div>
         </section>
       </div>
-    </>
+    </div>
   )
 }
 
@@ -429,6 +655,8 @@ function App() {
   const [sla, setSla] = useState(null)
   const [exceptions, setExceptions] = useState([])
   const [stores, setStores] = useState([])
+  const [slaOrders, setSlaOrders] = useState(null)
+  const [slaOrdersError, setSlaOrdersError] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
@@ -438,6 +666,23 @@ function App() {
 
   useEffect(() => {
     let isMounted = true
+
+    getSlaOrders()
+      .then((response) => {
+        if (isMounted) {
+          setSlaOrders(getArray(response.data))
+        }
+      })
+      .catch((err) => {
+        if (!isMounted) return
+
+        const detail = err.response?.data?.detail
+        setSlaOrdersError(
+          (typeof detail === 'string' && detail) ||
+          err.message ||
+          'Could not load order records.'
+        )
+      })
 
     Promise.all([
       getKpis(),
@@ -516,7 +761,7 @@ function App() {
             <div><span className="breadcrumb">Workspace /</span><strong>{pageTitle}</strong></div>
           </div>
           <div className="topbar-right">
-            <span className="environment-tag"><span className="online-dot" /> System connected</span>
+            <span className="environment-tag prototype-tag"><span className="online-dot" /> Prototype dataset</span>
             <div className="user-avatar">OT</div>
           </div>
         </header>
@@ -536,7 +781,7 @@ function App() {
             <div className="loading-screen"><RefreshCw className="spin" size={25} /><strong>Loading operations data...</strong><span>Connecting to MacroOps AI backend</span></div>
           ) : (
             <>
-              {activePage === 'overview' && <Overview kpis={kpis} sla={sla} exceptions={exceptions} stores={stores} onNavigate={navigate} />}
+              {activePage === 'overview' && <Overview kpis={kpis} sla={sla} exceptions={exceptions} stores={stores} slaOrders={slaOrders} slaOrdersError={slaOrdersError} onNavigate={navigate} />}
               {activePage === 'sla' && <SlaPage sla={sla} kpis={kpis} />}
               {activePage === 'exceptions' && <ExceptionsPage exceptions={exceptions} />}
               {activePage === 'stores' && <StoresPage stores={stores} />}
