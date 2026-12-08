@@ -14,6 +14,21 @@ export const getSlaSummary = () => api.get('/api/sla/summary')
 export const getSlaOrders = () => api.get('/api/sla/orders')
 export const getStores = () => api.get('/api/stores')
 export const getExceptions = () => api.get('/api/exceptions')
+export const getExceptionDetails = (exceptionId) =>
+  api.get(`/api/exceptions/${encodeURIComponent(exceptionId)}`)
+export const assignException = (exceptionId, assignedTo) =>
+  api.patch(`/api/exceptions/${encodeURIComponent(exceptionId)}/assign`, {
+    assigned_to: assignedTo,
+  })
+export const submitExceptionApproval = (exceptionId, decision, approver) =>
+  api.post(`/api/exceptions/${encodeURIComponent(exceptionId)}/approval`, {
+    decision,
+    approver,
+  })
+export const resolveException = (exceptionId, resolution) =>
+  api.post(`/api/exceptions/${encodeURIComponent(exceptionId)}/resolve`, {
+    resolution,
+  })
 
 export const askSopAssistant = (query) =>
   api.post('/api/sop/ask', {

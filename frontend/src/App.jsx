@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock3,
+  Eye,
   LayoutDashboard,
   Menu,
   MessageSquareText,
@@ -37,11 +38,15 @@ import {
 } from 'recharts'
 import {
   askSopAssistant,
+  assignException,
   getExceptions,
+  getExceptionDetails,
   getKpis,
   getSlaOrders,
   getSlaSummary,
   getStores,
+  resolveException,
+  submitExceptionApproval,
 } from './api'
 import './App.css'
 
@@ -53,11 +58,51 @@ const navigation = [
   { id: 'assistant', label: 'SOP AI Assistant', icon: Bot },
 ]
 
+const exceptionStatusConfig = [
+  { value: 'Resolved/Closed', label: 'Resolved / Closed', color: '#20B8A6' },
+  { value: 'Under Investigation', label: 'Under Investigation', color: '#7771E8' },
+  { value: 'Open', label: 'Open', color: '#5688C7' },
+  { value: 'Pending Approval', label: 'Pending Approval', color: '#F3A64A' },
+]
+
+const exceptionCategoryColors = [
+  '#5688C7',
+  '#20B8A6',
+  '#7771E8',
+  '#F3A64A',
+  '#E76F79',
+  '#4F9D55',
+  '#409DAD',
+  '#A577C7',
+]
+
+const allowedApprovalDecisions = ['Approved', 'Rejected', 'Edited']
+
 const number = (value) =>
   typeof value === 'number' ? value.toLocaleString('en-IN') : value ?? '—'
 
 const percent = (value) =>
   typeof value === 'number' ? `${value.toFixed(2)}%` : '—'
+
+function getApiErrorMessage(error, fallback) {
+  const detail = error.response?.data?.detail
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item) => item.msg).filter(Boolean)
+    if (messages.length) return messages.join(' ')
+  }
+  return error.message || fallback
+}
+
+function formatExceptionDateTime(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  return new Intl.DateTimeFormat('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(date)
+}
 
 const slaStatusConfig = [
   { name: 'On Time', color: '#20B8A6' },
@@ -192,6 +237,53 @@ function buildExceptionChartData(exceptions) {
     })
 
   return { data, statuses }
+}
+
+function buildExceptionAnalytics(exceptions) {
+  const statusCounts = new Map(exceptionStatusConfig.map(({ value }) => [value, 0]))
+  const categoryCounts = new Map()
+  const statusValues = new Map(
+    exceptionStatusConfig.map(({ value }) => [value.toLowerCase(), value])
+  )
+
+  exceptions.forEach((item) => {
+    const status = statusValues.get(String(item.status || '').trim().toLowerCase())
+    if (status) {
+      statusCounts.set(status, statusCounts.get(status) + 1)
+    }
+
+    const category = String(item.category || '').trim()
+    if (category) {
+      categoryCounts.set(category, (categoryCounts.get(category) || 0) + 1)
+    }
+  })
+
+  const statusData = exceptionStatusConfig.map(({ value, label, color }) => ({
+    value,
+    name: label,
+    count: statusCounts.get(value),
+    color,
+  }))
+  const categoryData = [...categoryCounts.entries()]
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count || a.category.localeCompare(b.category))
+    .map((item, index) => ({
+      ...item,
+      color: exceptionCategoryColors[index % exceptionCategoryColors.length],
+    }))
+
+  return { statusData, categoryData }
+}
+
+function ExceptionStatusPill({ status }) {
+  const value = String(status || 'Unknown')
+  const normalized = value.toLowerCase()
+  const tone = normalized === 'resolved/closed' ? 'resolved'
+    : normalized === 'under investigation' ? 'investigating'
+      : normalized === 'pending approval' ? 'pending'
+        : normalized === 'open' ? 'open' : 'unknown'
+
+  return <span className={`exception-status-pill ${tone}`}>{value}</span>
 }
 
 function buildOrderStatusData(orders, expectedTotal) {
@@ -736,53 +828,457 @@ function SlaStatusBadge({ status }) {
   return <span className={`sla-status-badge ${tone}`}>{value}</span>
 }
 
-function ExceptionsPage({ exceptions }) {
+function ExceptionsPage({
+  exceptions,
+  exceptionsLoading,
+  exceptionsError,
+  onRefresh,
+}) {
   const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('all')
-
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [categoryFilter, setCategoryFilter] = useState('all')
+  const [storeFilter, setStoreFilter] = useState('all')
+  const [selectedExceptionId, setSelectedExceptionId] = useState('')
+  const [listRefreshError, setListRefreshError] = useState('')
+  const { statusData, categoryData } = buildExceptionAnalytics(exceptions)
+  const query = search.trim().toLowerCase()
+  const statusOptions = [...new Set(exceptions.map((item) => String(item.status || '').trim()).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b))
+  const categoryOptions = [...new Set(exceptions.map((item) => String(item.category || '').trim()).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b))
+  const storeOptions = [...new Set(exceptions.map((item) => String(item.store_id || '').trim()).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b))
   const filtered = exceptions.filter((item) => {
-    const query = search.toLowerCase()
-    const matchesSearch = [item.exception_id, item.order_id, item.store_id, item.category]
+    const matchesSearch = !query || [item.exception_id, item.order_id, item.store_id, item.category]
       .some((value) => String(value || '').toLowerCase().includes(query))
-    const matchesStatus = status === 'all' || String(item.status || '').toLowerCase() === status
-    return matchesSearch && matchesStatus
+    const matchesStatus = statusFilter === 'all' || String(item.status || '').toLowerCase() === statusFilter
+    const matchesCategory = categoryFilter === 'all' || String(item.category || '').toLowerCase() === categoryFilter
+    const matchesStore = storeFilter === 'all' || String(item.store_id || '').toLowerCase() === storeFilter
+    return matchesSearch && matchesStatus && matchesCategory && matchesStore
   })
+  const displayedExceptions = filtered.slice(0, 100)
+  const totalExceptions = exceptions.length
+  const unresolvedExceptions = exceptions.filter((item) => (
+    String(item.status || '').toLowerCase() !== 'resolved/closed'
+  )).length
+  const pendingApproval = exceptions.filter((item) => (
+    String(item.status || '').toLowerCase() === 'pending approval'
+  )).length
+  const resolvedClosed = exceptions.filter((item) => (
+    String(item.status || '').toLowerCase() === 'resolved/closed'
+  )).length
+  const statusTotal = statusData.reduce((sum, item) => sum + item.count, 0)
+  const chartHeight = Math.max(300, categoryData.length * 38 + 60)
+  const hasFilters = Boolean(search || statusFilter !== 'all' || categoryFilter !== 'all' || storeFilter !== 'all')
 
-  const statuses = [...new Set(exceptions.map((item) => String(item.status || '').toLowerCase()).filter(Boolean))]
+  function clearFilters() {
+    setSearch('')
+    setStatusFilter('all')
+    setCategoryFilter('all')
+    setStoreFilter('all')
+  }
+
+  async function retryListLoad() {
+    setListRefreshError('')
+    try {
+      await onRefresh()
+    } catch (error) {
+      setListRefreshError(getApiErrorMessage(error, 'Could not refresh exception records.'))
+    }
+  }
 
   return (
-    <>
-      <SectionHeading eyebrow="OPERATIONAL ISSUE MANAGEMENT" title="Exceptions" description="Review exception records and identify issues requiring attention." />
-      <section className="panel">
-        <div className="filter-row">
-          <div className="search-box"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search exception, order or store..." /></div>
-          <select value={status} onChange={(event) => setStatus(event.target.value)}>
-            <option value="all">All statuses</option>
-            {statuses.map((item) => <option key={item} value={item}>{item}</option>)}
-          </select>
-          <span className="result-count">{filtered.length} records</span>
+    <div className="exceptions-page">
+      <SectionHeading
+        eyebrow="OPERATIONAL ISSUE MANAGEMENT"
+        title="Exception Management"
+        description="Review, assign, approve and resolve operational exceptions."
+      />
+      <div className="metric-grid exceptions-kpi-grid">
+        <MetricCard title="Total Exceptions" value={number(totalExceptions)} subtitle="Records in the current response" icon={Activity} />
+        <MetricCard title="Unresolved Exceptions" value={number(unresolvedExceptions)} subtitle="Not Resolved / Closed" icon={AlertTriangle} tone="red" />
+        <MetricCard title="Pending Approval" value={number(pendingApproval)} subtitle="Awaiting an approval decision" icon={Clock3} tone="orange" />
+        <MetricCard title="Resolved / Closed" value={number(resolvedClosed)} subtitle="Completed exception records" icon={CheckCircle2} tone="green" />
+      </div>
+
+      <div className="exceptions-analytics-grid">
+        <section className="panel exceptions-chart-panel exceptions-status-panel">
+          <div className="exceptions-panel-heading">
+            <div><h3>Exception Status Distribution</h3><p>Current status across returned exception records.</p></div>
+            <span className="exceptions-chart-total">{number(statusTotal)} records</span>
+          </div>
+          {statusTotal > 0 ? (
+            <div className="exceptions-status-content">
+              <div className="exceptions-status-donut">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={statusData} dataKey="count" nameKey="name" innerRadius="64%" outerRadius="88%" paddingAngle={3} stroke="none">
+                      {statusData.map((item) => <Cell key={item.value} fill={item.color} />)}
+                    </Pie>
+                    <Tooltip formatter={(value) => [number(value), 'Exceptions']} />
+                  </PieChart>
+                </ResponsiveContainer>
+                <div className="exceptions-donut-center"><strong>{number(statusTotal)}</strong><span>exceptions</span></div>
+              </div>
+              <div className="exceptions-status-legend" aria-label="Exception status counts">
+                {statusData.map((item) => (
+                  <div className="exceptions-legend-item" key={item.value}>
+                    <span><i style={{ backgroundColor: item.color }} />{item.name}</span>
+                    <strong>{number(item.count)}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="exceptions-chart-empty">No exception statuses are available to chart.</div>
+          )}
+        </section>
+
+        <section className="panel exceptions-chart-panel exceptions-category-panel">
+          <div className="exceptions-panel-heading">
+            <div><h3>Exceptions by Category</h3><p>Counts grouped from the returned exception records.</p></div>
+            <span className="exceptions-chart-total">{number(totalExceptions)} records</span>
+          </div>
+          {categoryData.length > 0 ? (
+            <div className="exceptions-category-chart" style={{ height: chartHeight }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={categoryData} layout="vertical" margin={{ top: 4, right: 24, left: 8, bottom: 4 }} barCategoryGap={10}>
+                  <CartesianGrid stroke="#e0e6ee" strokeDasharray="3 3" horizontal={false} />
+                  <XAxis type="number" allowDecimals={false} tick={{ fill: '#526176', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <YAxis type="category" dataKey="category" width={156} tick={{ fill: '#354a63', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <Tooltip formatter={(value) => [number(value), 'Exceptions']} />
+                  <Bar dataKey="count" name="Exceptions" radius={[0, 6, 6, 0]} maxBarSize={23}>
+                    {categoryData.map((item) => <Cell key={item.category} fill={item.color} />)}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="exceptions-chart-empty">No exception categories are available to chart.</div>
+          )}
+        </section>
+      </div>
+
+      <section className="panel exceptions-management-panel">
+        <div className="exceptions-management-heading">
+          <div><h3>Exception Register</h3><p>Search, filter and open a record to view its workflow details.</p></div>
+          <span className="exceptions-result-count">{number(filtered.length)} matching records</span>
         </div>
-        <div className="table-wrap">
-          <table>
-            <thead><tr><th>Exception ID</th><th>Category</th><th>Order ID</th><th>Store ID</th><th>Assigned To</th><th>Status</th></tr></thead>
-            <tbody>
-              {filtered.slice(0, 100).map((item, index) => (
-                <tr key={item.exception_id || index}>
-                  <td className="strong-cell">{item.exception_id || '—'}</td>
-                  <td>{item.category || '—'}</td>
-                  <td>{item.order_id || '—'}</td>
-                  <td>{item.store_id || '—'}</td>
-                  <td>{item.assigned_to || 'Unassigned'}</td>
-                  <td><StatusPill status={item.status} /></td>
-                </tr>
-              ))}
-              {filtered.length === 0 && <tr><td colSpan="6" className="empty-cell">No matching exceptions found.</td></tr>}
-            </tbody>
-          </table>
+        <div className="exceptions-filter-row">
+          <label className="exceptions-search-box">
+            <Search size={16} />
+            <span className="sr-only">Search exceptions</span>
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search exception, order, store or category..."
+            />
+          </label>
+          <label>
+            <span>Status</span>
+            <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+              <option value="all">All statuses</option>
+              {statusOptions.map((item) => <option key={item} value={item.toLowerCase()}>{item}</option>)}
+            </select>
+          </label>
+          <label>
+            <span>Category</span>
+            <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}>
+              <option value="all">All categories</option>
+              {categoryOptions.map((item) => <option key={item} value={item.toLowerCase()}>{item}</option>)}
+            </select>
+          </label>
+          <label>
+            <span>Store</span>
+            <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
+              <option value="all">All stores</option>
+              {storeOptions.map((item) => <option key={item} value={item.toLowerCase()}>{item}</option>)}
+            </select>
+          </label>
+          <button className="exceptions-clear-button" type="button" onClick={clearFilters} disabled={!hasFilters}>
+            <RotateCcw size={14} /> Clear filters
+          </button>
         </div>
-        {filtered.length > 100 && <p className="table-footnote">Showing the first 100 matching records.</p>}
+        {(exceptionsError || listRefreshError) && (
+          <div className="exceptions-list-error" role="alert">
+            {listRefreshError || exceptionsError}
+          </div>
+        )}
+        {exceptionsLoading && exceptions.length === 0 ? (
+          <div className="exceptions-table-state" role="status"><RefreshCw className="spin" size={18} /> Loading exception records...</div>
+        ) : exceptionsError ? (
+          <div className="exceptions-table-state exceptions-table-error" role="alert">
+            <div><strong>Exception records unavailable</strong><span>{exceptionsError}</span></div>
+            <button type="button" onClick={retryListLoad} disabled={exceptionsLoading}>
+              <RefreshCw size={14} /> Retry
+            </button>
+          </div>
+        ) : exceptions.length === 0 ? (
+          <div className="exceptions-table-state">No exception records were returned.</div>
+        ) : filtered.length === 0 ? (
+          <div className="exceptions-table-state">No exceptions match the selected search and filters.</div>
+        ) : (
+          <>
+            <div className="table-wrap exceptions-table-wrap">
+              <table className="exceptions-table">
+                <thead>
+                  <tr><th>Exception ID</th><th>Category</th><th>Order ID</th><th>Store ID</th><th>Detected At</th><th>Assigned To</th><th>Status</th><th>Details</th></tr>
+                </thead>
+                <tbody>
+                  {displayedExceptions.map((item, index) => (
+                    <tr key={item.exception_id || index}>
+                      <td data-label="Exception ID" className="strong-cell">{item.exception_id || '—'}</td>
+                      <td data-label="Category">{item.category || '—'}</td>
+                      <td data-label="Order ID">{item.order_id || '—'}</td>
+                      <td data-label="Store ID">{item.store_id || '—'}</td>
+                      <td data-label="Detected At">{formatExceptionDateTime(item.detected_at)}</td>
+                      <td data-label="Assigned To">{item.assigned_to || 'Unassigned'}</td>
+                      <td data-label="Status"><ExceptionStatusPill status={item.status} /></td>
+                      <td data-label="Details">
+                        <button className="exception-view-button" type="button" onClick={() => setSelectedExceptionId(item.exception_id)}>
+                          <Eye size={14} /> View details
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {filtered.length > displayedExceptions.length && (
+              <p className="exceptions-table-footnote">Showing the first {number(displayedExceptions.length)} of {number(filtered.length)} matching records.</p>
+            )}
+          </>
+        )}
       </section>
-    </>
+      {selectedExceptionId && (
+        <ExceptionDetailsDrawer
+          key={selectedExceptionId}
+          exceptionId={selectedExceptionId}
+          onClose={() => setSelectedExceptionId('')}
+          onRefreshList={onRefresh}
+        />
+      )}
+    </div>
+  )
+}
+
+function ExceptionDetailsDrawer({ exceptionId, onClose, onRefreshList }) {
+  const [detail, setDetail] = useState(null)
+  const [detailLoading, setDetailLoading] = useState(true)
+  const [detailError, setDetailError] = useState('')
+  const [detailReloadToken, setDetailReloadToken] = useState(0)
+  const [assignedTo, setAssignedTo] = useState('')
+  const [approver, setApprover] = useState('')
+  const [decision, setDecision] = useState('Approved')
+  const [resolution, setResolution] = useState('')
+  const [pendingAction, setPendingAction] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [actionSuccess, setActionSuccess] = useState('')
+
+  useEffect(() => {
+    let isCurrent = true
+    getExceptionDetails(exceptionId)
+      .then((response) => {
+        if (!isCurrent) return
+        setDetail(response.data)
+        setAssignedTo(response.data?.assigned_to || '')
+        setDetailError('')
+      })
+      .catch((error) => {
+        if (isCurrent) {
+          setDetailError(getApiErrorMessage(error, 'Could not load exception details.'))
+        }
+      })
+      .finally(() => {
+        if (isCurrent) setDetailLoading(false)
+      })
+
+    return () => {
+      isCurrent = false
+    }
+  }, [exceptionId, detailReloadToken])
+
+  const isClosed = String(detail?.status || '').toLowerCase() === 'resolved/closed'
+  const canApprove = Boolean(detail?.approval_applicable) && !isClosed
+  const hasApprovalDecision = allowedApprovalDecisions.includes(detail?.approval_decision)
+  const canResolve = Boolean(detail) && !isClosed && (
+    !detail.approval_applicable || hasApprovalDecision
+  )
+
+  async function runWorkflow(action, request, successMessage) {
+    if (pendingAction) return
+
+    setPendingAction(action)
+    setActionError('')
+    setActionSuccess('')
+    let actionConfirmed = false
+
+    try {
+      await request()
+      actionConfirmed = true
+      setActionSuccess(successMessage)
+      setDetailLoading(true)
+      setDetailError('')
+      const [detailResponse] = await Promise.all([
+        getExceptionDetails(exceptionId),
+        onRefreshList(),
+      ])
+      setDetail(detailResponse.data)
+      setAssignedTo(detailResponse.data?.assigned_to || '')
+      if (action === 'resolve') setResolution('')
+    } catch (error) {
+      const message = getApiErrorMessage(error, 'The request could not be completed.')
+      setActionError(actionConfirmed
+        ? `The action was saved, but exception data could not be refreshed: ${message}`
+        : message)
+    } finally {
+      setDetailLoading(false)
+      setPendingAction('')
+    }
+  }
+
+  function submitAssignment(event) {
+    event.preventDefault()
+    const value = assignedTo.trim()
+    if (!value) return
+    runWorkflow(
+      'assign',
+      () => assignException(exceptionId, value),
+      'Assignee updated successfully.'
+    )
+  }
+
+  function submitApproval(event) {
+    event.preventDefault()
+    const approverName = approver.trim()
+    if (!canApprove || !approverName || pendingAction) return
+    runWorkflow(
+      'approval',
+      () => submitExceptionApproval(exceptionId, decision, approverName),
+      'Approval decision recorded successfully.'
+    )
+  }
+
+  function submitResolution(event) {
+    event.preventDefault()
+    const notes = resolution.trim()
+    if (!canResolve || !notes || pendingAction) return
+    runWorkflow(
+      'resolve',
+      () => resolveException(exceptionId, notes),
+      'Resolution saved successfully.'
+    )
+  }
+
+  const detailFields = detail ? [
+    { label: 'Exception ID', value: detail.exception_id },
+    { label: 'Category', value: detail.category },
+    { label: 'Order ID', value: detail.order_id },
+    { label: 'Store ID', value: detail.store_id },
+    { label: 'SKU ID', value: detail.sku_id },
+    { label: 'Detected At', value: formatExceptionDateTime(detail.detected_at) },
+    { label: 'Current Status', value: detail.status, status: true },
+    { label: 'Assigned To', value: detail.assigned_to },
+    { label: 'Approval Applicable', value: detail.approval_applicable === true ? 'Yes' : detail.approval_applicable === false ? 'No' : null },
+    { label: 'Approver', value: detail.approver },
+    { label: 'Approval Decision', value: detail.approval_decision },
+    { label: 'Approved At', value: formatExceptionDateTime(detail.approved_at) },
+    { label: 'Resolved At', value: formatExceptionDateTime(detail.resolved_at) },
+    { label: 'Updated At', value: formatExceptionDateTime(detail.updated_at) },
+  ] : []
+
+  return (
+    <div className="exception-drawer-backdrop" onClick={onClose}>
+      <aside
+        className="exception-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="exception-drawer-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="exception-drawer-header">
+          <div><span className="exceptions-drawer-eyebrow">EXCEPTION WORKFLOW</span><h2 id="exception-drawer-title">Exception details</h2><p>{exceptionId}</p></div>
+          <button className="exception-drawer-close" type="button" onClick={onClose} aria-label="Close exception details"><X size={19} /></button>
+        </header>
+        <div className="exception-drawer-content">
+          {detailLoading && !detail ? (
+            <div className="exception-drawer-state" role="status"><RefreshCw className="spin" size={19} /> Loading exception details...</div>
+          ) : detailError && !detail ? (
+            <div className="exception-drawer-state exception-drawer-error" role="alert">
+              <strong>Could not load this exception</strong><span>{detailError}</span>
+              <button type="button" onClick={() => { setDetailLoading(true); setDetailError(''); setDetailReloadToken((token) => token + 1) }}>Retry</button>
+            </div>
+          ) : detail && (
+            <>
+              {detailLoading && <div className="exception-refresh-indicator" role="status"><RefreshCw className="spin" size={14} /> Refreshing exception data...</div>}
+              <section className="exception-detail-section">
+                <div className="exception-detail-grid">
+                  {detailFields.map((field) => (
+                    <div className={field.label === 'Exception ID' ? 'wide-detail-field' : ''} key={field.label}>
+                      <span>{field.label}</span>
+                      <strong>{field.status ? <ExceptionStatusPill status={field.value} /> : field.value || '—'}</strong>
+                    </div>
+                  ))}
+                  <div className="wide-detail-field exception-resolution-field">
+                    <span>Resolution</span><p>{detail.resolution || '—'}</p>
+                  </div>
+                </div>
+              </section>
+
+              {actionError && <div className="exception-action-feedback error" role="alert">{actionError}</div>}
+              {actionSuccess && <div className="exception-action-feedback success" role="status">{actionSuccess}</div>}
+
+              <section className="exception-workflows">
+                <form className="exception-workflow-card assign-workflow" onSubmit={submitAssignment}>
+                  <div className="exception-workflow-heading"><h3>Assignment</h3><p>Set the person responsible for this exception.</p></div>
+                  <label>Assignee
+                    <input value={assignedTo} onChange={(event) => setAssignedTo(event.target.value)} maxLength={100} placeholder="Enter assignee name or ID" />
+                  </label>
+                  <button className="exception-action-button teal-action" type="submit" disabled={Boolean(pendingAction) || !assignedTo.trim()}>
+                    {pendingAction === 'assign' ? <><RefreshCw className="spin" size={14} /> Saving...</> : 'Save assignment'}
+                  </button>
+                </form>
+
+                {canApprove && (
+                  <form className="exception-workflow-card approval-workflow" onSubmit={submitApproval}>
+                    <div className="exception-workflow-heading"><h3>Approval</h3><p>Record a supported decision for this exception.</p></div>
+                    <label>Decision
+                      <select value={decision} onChange={(event) => setDecision(event.target.value)}>
+                        {allowedApprovalDecisions.map((item) => <option key={item} value={item}>{item}</option>)}
+                      </select>
+                    </label>
+                    <label>Approver
+                      <input value={approver} onChange={(event) => setApprover(event.target.value)} maxLength={100} placeholder="Enter approver name or ID" />
+                    </label>
+                    <button className="exception-action-button violet-action" type="submit" disabled={Boolean(pendingAction) || !approver.trim()}>
+                      {pendingAction === 'approval' ? <><RefreshCw className="spin" size={14} /> Submitting...</> : 'Submit decision'}
+                    </button>
+                  </form>
+                )}
+
+                {!isClosed && detail.approval_applicable && !hasApprovalDecision && (
+                  <div className="exception-workflow-note">A recorded approval decision is required before this exception can be resolved.</div>
+                )}
+
+                {canResolve && (
+                  <form className="exception-workflow-card resolution-workflow" onSubmit={submitResolution}>
+                    <div className="exception-workflow-heading"><h3>Resolution</h3><p>Record how this exception was resolved.</p></div>
+                    <label>Resolution notes
+                      <textarea value={resolution} onChange={(event) => setResolution(event.target.value)} rows={4} maxLength={2000} placeholder="Describe the resolution..." />
+                    </label>
+                    <button className="exception-action-button coral-action" type="submit" disabled={Boolean(pendingAction) || !resolution.trim()}>
+                      {pendingAction === 'resolve' ? <><RefreshCw className="spin" size={14} /> Saving...</> : 'Resolve exception'}
+                    </button>
+                  </form>
+                )}
+
+                {isClosed && <div className="exception-workflow-note">This exception is closed. Assignment remains available.</div>}
+              </section>
+            </>
+          )}
+        </div>
+      </aside>
+    </div>
   )
 }
 
@@ -892,6 +1388,8 @@ function App() {
   const [kpis, setKpis] = useState(null)
   const [sla, setSla] = useState(null)
   const [exceptions, setExceptions] = useState([])
+  const [exceptionsLoading, setExceptionsLoading] = useState(true)
+  const [exceptionsError, setExceptionsError] = useState('')
   const [stores, setStores] = useState([])
   const [slaOrders, setSlaOrders] = useState(null)
   const [slaOrdersLoading, setSlaOrdersLoading] = useState(true)
@@ -928,10 +1426,30 @@ function App() {
         }
       })
 
+    const exceptionsRequest = getExceptions()
+      .then((response) => {
+        if (isMounted) {
+          setExceptions(getArray(response.data))
+          setExceptionsError('')
+        }
+        return response
+      })
+      .catch((err) => {
+        if (isMounted) {
+          setExceptionsError(getApiErrorMessage(err, 'Could not load exception records.'))
+        }
+        throw err
+      })
+      .finally(() => {
+        if (isMounted) {
+          setExceptionsLoading(false)
+        }
+      })
+
     Promise.all([
       getKpis(),
       getSlaSummary(),
-      getExceptions(),
+      exceptionsRequest,
       getStores(),
     ])
       .then((results) => {
@@ -939,7 +1457,6 @@ function App() {
 
         setKpis(results[0].data)
         setSla(results[1].data)
-        setExceptions(getArray(results[2].data))
         setStores(getArray(results[3].data))
       })
       .catch((err) => {
@@ -961,6 +1478,22 @@ function App() {
       isMounted = false
     }
   }, [])
+
+  async function refreshExceptions() {
+    setExceptionsLoading(true)
+    setExceptionsError('')
+    try {
+      const response = await getExceptions()
+      const records = getArray(response.data)
+      setExceptions(records)
+      return records
+    } catch (err) {
+      setExceptionsError(getApiErrorMessage(err, 'Could not refresh exception records.'))
+      throw err
+    } finally {
+      setExceptionsLoading(false)
+    }
+  }
 
   function navigate(page) {
     setActivePage(page)
@@ -1034,7 +1567,14 @@ function App() {
                   slaOrdersError={slaOrdersError}
                 />
               )}
-              {activePage === 'exceptions' && <ExceptionsPage exceptions={exceptions} />}
+              {activePage === 'exceptions' && (
+                <ExceptionsPage
+                  exceptions={exceptions}
+                  exceptionsLoading={exceptionsLoading}
+                  exceptionsError={exceptionsError}
+                  onRefresh={refreshExceptions}
+                />
+              )}
               {activePage === 'stores' && <StoresPage stores={stores} />}
               {activePage === 'assistant' && <AssistantPage />}
             </>
