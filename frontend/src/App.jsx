@@ -1,15 +1,17 @@
 
-import { useEffect,  useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  BookOpen,
   Bot,
   Boxes,
   CheckCircle2,
   ChevronRight,
   Clock3,
   Eye,
+  FileText,
   LayoutDashboard,
   Menu,
   MessageSquareText,
@@ -18,6 +20,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Sparkles,
   ShieldCheck,
   Store,
   Truck,
@@ -50,6 +53,8 @@ import {
 } from './api'
 import './App.css'
 
+const ReactMarkdown = lazy(() => import('react-markdown'))
+
 const navigation = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'sla', label: 'SLA Monitoring', icon: Clock3 },
@@ -77,6 +82,12 @@ const exceptionCategoryColors = [
 ]
 
 const allowedApprovalDecisions = ['Approved', 'Rejected', 'Edited']
+
+const suggestedSopQuestions = [
+  'What should operations staff do when an order is delayed?',
+  'How should a picking delay be handled?',
+  'What should staff do when a rider is unavailable?',
+]
 
 const number = (value) =>
   typeof value === 'number' ? value.toLocaleString('en-IN') : value ?? '—'
@@ -109,6 +120,14 @@ const slaStatusConfig = [
   { name: 'Breached', color: '#E76F79' },
   { name: 'Not Applicable', color: '#9AA6B2' },
   { name: 'At Risk', color: '#F3A64A' },
+]
+
+const storeChartColors = ['#5688C7', '#20B8A6', '#7771E8', '#F3A64A', '#E76F79', '#4F9D55']
+const storeExceptionStatusConfig = [
+  { value: 'Resolved/Closed', key: 'resolvedClosed', label: 'Resolved / Closed', color: '#20B8A6' },
+  { value: 'Under Investigation', key: 'underInvestigation', label: 'Under Investigation', color: '#7771E8' },
+  { value: 'Open', key: 'open', label: 'Open', color: '#5688C7' },
+  { value: 'Pending Approval', key: 'pendingApproval', label: 'Pending Approval', color: '#F3A64A' },
 ]
 
 function getArray(data) {
@@ -1282,23 +1301,620 @@ function ExceptionDetailsDrawer({ exceptionId, onClose, onRefreshList }) {
   )
 }
 
-function StoresPage({ stores }) {
+function getDurationMinutes(start, end) {
+  if (!start || !end) return null
+
+  const startTime = Date.parse(start)
+  const endTime = Date.parse(end)
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime < startTime) return null
+
+  return (endTime - startTime) / 60000
+}
+
+function average(values) {
+  return values.length ? values.reduce((total, value) => total + value, 0) / values.length : null
+}
+
+function buildStoreMetrics(stores, orders, exceptions) {
+  const ordersByStore = new Map()
+  const exceptionsByStore = new Map()
+
+  orders.forEach((order) => {
+    const storeId = String(order.store_id || '')
+    if (!storeId) return
+    const records = ordersByStore.get(storeId) || []
+    records.push(order)
+    ordersByStore.set(storeId, records)
+  })
+
+  exceptions.forEach((exception) => {
+    const storeId = String(exception.store_id || '')
+    if (!storeId) return
+    const records = exceptionsByStore.get(storeId) || []
+    records.push(exception)
+    exceptionsByStore.set(storeId, records)
+  })
+
+  return stores.map((store) => {
+    const storeId = String(store.store_id || '')
+    const storeOrders = ordersByStore.get(storeId) || []
+    const storeExceptions = exceptionsByStore.get(storeId) || []
+    const deliveredOrders = storeOrders.filter((order) => order.order_status === 'Delivered')
+    const onTimeDelivered = deliveredOrders.filter((order) => order.sla_status === 'On Time')
+    const deliveredLate = deliveredOrders.filter((order) => order.sla_status === 'Breached')
+    const activeOrders = storeOrders.filter((order) => order.order_status === 'In Progress')
+    const breachedOrders = storeOrders.filter((order) => order.sla_status === 'Breached')
+    const activeAtRisk = storeOrders.filter((order) => (
+      order.order_status === 'In Progress' && order.sla_status === 'At Risk'
+    ))
+    const activeBreached = storeOrders.filter((order) => (
+      order.order_status === 'In Progress' && order.sla_status === 'Breached'
+    ))
+    const pickingDurations = storeOrders
+      .map((order) => getDurationMinutes(order.pick_start, order.pick_end))
+      .filter((duration) => duration !== null)
+    const packingDurations = storeOrders
+      .map((order) => getDurationMinutes(order.pack_start, order.pack_end))
+      .filter((duration) => duration !== null)
+    const orderStatusCounts = {}
+    const slaStatusCounts = {}
+    const exceptionStatusCounts = {}
+    const exceptionCategoryCounts = {}
+
+    storeOrders.forEach((order) => {
+      const orderStatus = String(order.order_status || 'Unknown')
+      const slaStatus = String(order.sla_status || 'Unknown')
+      orderStatusCounts[orderStatus] = (orderStatusCounts[orderStatus] || 0) + 1
+      slaStatusCounts[slaStatus] = (slaStatusCounts[slaStatus] || 0) + 1
+    })
+
+    storeExceptions.forEach((exception) => {
+      const status = String(exception.status || 'Unknown')
+      const category = String(exception.category || 'Unknown')
+      exceptionStatusCounts[status] = (exceptionStatusCounts[status] || 0) + 1
+      exceptionCategoryCounts[category] = (exceptionCategoryCounts[category] || 0) + 1
+    })
+
+    return {
+      store,
+      storeId,
+      storeOrders,
+      storeExceptions,
+      totalOrders: storeOrders.length,
+      deliveredOrders: deliveredOrders.length,
+      onTimeDelivered: onTimeDelivered.length,
+      deliveredLate: deliveredLate.length,
+      slaCompliance: deliveredOrders.length
+        ? (onTimeDelivered.length / deliveredOrders.length) * 100
+        : null,
+      activeOrders: activeOrders.length,
+      breachedOrders: breachedOrders.length,
+      activeAtRisk: activeAtRisk.length,
+      activeBreached: activeBreached.length,
+      totalExceptions: storeExceptions.length,
+      averagePickingTime: average(pickingDurations),
+      pickingRecordCount: pickingDurations.length,
+      averagePackingTime: average(packingDurations),
+      packingRecordCount: packingDurations.length,
+      orderStatusCounts,
+      slaStatusCounts,
+      exceptionStatusCounts,
+      exceptionCategoryCounts,
+    }
+  })
+}
+
+function StoreChartState({ loading, error, empty, emptyMessage, children }) {
+  if (loading) {
+    return <div className="stores-chart-state" role="status"><RefreshCw className="spin" size={18} /> Loading analytics data...</div>
+  }
+  if (error) {
+    return <div className="stores-chart-state error" role="alert"><AlertCircle size={18} /><span>{error}</span></div>
+  }
+  if (empty) {
+    return <div className="stores-chart-state">{emptyMessage}</div>
+  }
+  return children
+}
+
+function StoreDetailsDrawer({ metric, ordersAvailable, exceptionsAvailable, onClose }) {
+  const orderBreakdown = Object.entries(metric.orderStatusCounts).sort((a, b) => b[1] - a[1])
+  const slaBreakdown = Object.entries(metric.slaStatusCounts).sort((a, b) => b[1] - a[1])
+  const exceptionStatusBreakdown = Object.entries(metric.exceptionStatusCounts).sort((a, b) => b[1] - a[1])
+  const exceptionCategoryBreakdown = Object.entries(metric.exceptionCategoryCounts).sort((a, b) => b[1] - a[1])
+  const pincode = metric.store.pincode
+
   return (
-    <>
-      <SectionHeading eyebrow="FULFILLMENT NETWORK" title="Store Performance" description="View the store records currently available from the backend." />
-      <div className="store-card-grid">
-        {stores.map((store, index) => (
-          <article className="panel store-card" key={store.store_id || index}>
-            <span className="store-avatar large"><Store size={20} /></span>
-            <div className="store-card-title">{store.store_name || store.name || store.store_id || `Store ${index + 1}`}</div>
-            <div className="store-card-meta">{store.store_id || 'Store ID unavailable'}</div>
-            <div className="store-card-meta">{store.zone || 'Zone not provided'} {store.pincode ? `· ${store.pincode}` : ''}</div>
-            <StatusPill status={store.status || 'Active'} />
-          </article>
-        ))}
+    <div className="stores-detail-layer">
+      <button className="stores-detail-backdrop" onClick={onClose} aria-label="Close store details" />
+      <aside className="stores-detail-drawer" role="dialog" aria-modal="true" aria-labelledby="store-detail-title">
+        <header className="stores-detail-header">
+          <div>
+            <span className="stores-detail-eyebrow">FULFILLMENT NETWORK</span>
+            <h2 id="store-detail-title">{metric.store.store_name || metric.storeId || 'Store details'}</h2>
+            <p>{metric.storeId || 'Store ID unavailable'}</p>
+          </div>
+          <button className="stores-detail-close" onClick={onClose} aria-label="Close store details"><X size={19} /></button>
+        </header>
+        <div className="stores-detail-content">
+          <section className="stores-detail-metadata">
+            <div><span>Store ID</span><strong>{metric.storeId || '—'}</strong></div>
+            <div><span>Zone</span><strong>{metric.store.zone || '—'}</strong></div>
+            <div><span>Pincode</span><strong>{pincode === null || pincode === undefined || pincode === '' ? '—' : pincode}</strong></div>
+            <div><span>Status</span><StoreStatusPill status={metric.store.status} /></div>
+          </section>
+
+          <section className="stores-detail-section">
+            <div className="stores-detail-section-heading"><Package size={17} /><h3>Order and SLA performance</h3></div>
+            {ordersAvailable ? (
+              <>
+                <div className="stores-detail-stats">
+                  <div><span>Total orders</span><strong>{number(metric.totalOrders)}</strong></div>
+                  <div><span>Delivered</span><strong>{number(metric.deliveredOrders)}</strong></div>
+                  <div><span>On-time delivered</span><strong>{number(metric.onTimeDelivered)}</strong></div>
+                  <div><span>Delivered late</span><strong>{number(metric.deliveredLate)}</strong></div>
+                  <div><span>Active orders</span><strong>{number(metric.activeOrders)}</strong></div>
+                  <div><span>Total breached</span><strong>{number(metric.breachedOrders)}</strong></div>
+                  <div><span>Active at risk</span><strong>{number(metric.activeAtRisk)}</strong></div>
+                  <div><span>Active breached</span><strong>{number(metric.activeBreached)}</strong></div>
+                </div>
+                <p className="stores-detail-compliance">
+                  SLA compliance: <strong>{percent(metric.slaCompliance)}</strong>
+                  <span>{metric.onTimeDelivered} on time / {metric.deliveredOrders} delivered</span>
+                </p>
+                <StoreBreakdown title="Order status" rows={orderBreakdown} />
+                <StoreBreakdown title="SLA status" rows={slaBreakdown} />
+                <div className="stores-detail-stats duration-stats">
+                  <div>
+                    <span>Average picking time</span>
+                    <strong>{metric.averagePickingTime === null ? '—' : `${metric.averagePickingTime.toFixed(2)} min`}</strong>
+                    <small>{number(metric.pickingRecordCount)} valid records</small>
+                  </div>
+                  <div>
+                    <span>Average packing time</span>
+                    <strong>{metric.averagePackingTime === null ? '—' : `${metric.averagePackingTime.toFixed(2)} min`}</strong>
+                    <small>{number(metric.packingRecordCount)} valid records</small>
+                  </div>
+                </div>
+              </>
+            ) : <p className="stores-detail-unavailable">Order and SLA analytics are unavailable because the order source did not load.</p>}
+          </section>
+
+          <section className="stores-detail-section">
+            <div className="stores-detail-section-heading"><AlertTriangle size={17} /><h3>Exceptions</h3></div>
+            {exceptionsAvailable ? (
+              <>
+                <div className="stores-detail-total"><span>Total exceptions</span><strong>{number(metric.totalExceptions)}</strong></div>
+                <StoreBreakdown title="Exception status" rows={exceptionStatusBreakdown} />
+                <StoreBreakdown title="Exception category" rows={exceptionCategoryBreakdown} />
+              </>
+            ) : <p className="stores-detail-unavailable">Exception analytics are unavailable because the exception source did not load.</p>}
+          </section>
+        </div>
+      </aside>
+    </div>
+  )
+}
+
+function StoreBreakdown({ title, rows }) {
+  if (!rows.length) return null
+  return (
+    <div className="stores-breakdown">
+      <h4>{title}</h4>
+      <ul>
+        {rows.map(([label, count]) => <li key={label}><span>{label}</span><strong>{number(count)}</strong></li>)}
+      </ul>
+    </div>
+  )
+}
+
+function StoreStatusPill({ status }) {
+  const value = String(status || 'Unknown')
+  const normalized = value.toLowerCase()
+  const className = normalized === 'active' ? 'success' : 'neutral'
+  return <span className={`status-pill stores-status-pill ${className}`}>{value}</span>
+}
+
+function StoresPage({
+  stores,
+  storesLoading,
+  storesError,
+  slaOrders,
+  slaOrdersLoading,
+  slaOrdersError,
+  exceptions,
+  exceptionsLoading,
+  exceptionsError,
+}) {
+  const [search, setSearch] = useState('')
+  const [zoneFilter, setZoneFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [selectedStoreId, setSelectedStoreId] = useState('')
+  const ordersAvailable = !slaOrdersLoading && !slaOrdersError && Array.isArray(slaOrders)
+  const exceptionsAvailable = !exceptionsLoading && !exceptionsError
+  const storesAvailable = !storesLoading && !storesError
+  const orderRecords = ordersAvailable ? slaOrders : []
+  const exceptionRecords = exceptionsAvailable ? exceptions : []
+  const storeMetrics = buildStoreMetrics(stores, orderRecords, exceptionRecords)
+  const deliveredOrders = orderRecords.filter((order) => order.order_status === 'Delivered')
+  const onTimeDelivered = deliveredOrders.filter((order) => order.sla_status === 'On Time')
+  const totalSlaCompliance = deliveredOrders.length
+    ? (onTimeDelivered.length / deliveredOrders.length) * 100
+    : 0
+  const unresolvedExceptions = exceptionRecords.filter((exception) => (
+    !['resolved', 'closed', 'resolved/closed'].includes(String(exception.status || '').trim().toLowerCase())
+  )).length
+  const zones = [...new Set(stores.map((store) => store.zone).filter(Boolean))].sort()
+  const statuses = [...new Set(stores.map((store) => store.status).filter(Boolean))].sort()
+  const query = search.trim().toLowerCase()
+  const matchingMetrics = storeMetrics.filter(({ store }) => {
+    const matchesSearch = !query || [
+      store.store_name,
+      store.name,
+      store.store_id,
+      store.zone,
+      store.pincode,
+    ].some((value) => String(value ?? '').toLowerCase().includes(query))
+    const matchesZone = zoneFilter === 'all' || store.zone === zoneFilter
+    const matchesStatus = statusFilter === 'all' || store.status === statusFilter
+    return matchesSearch && matchesZone && matchesStatus
+  })
+  const selectedMetric = storeMetrics.find((metric) => metric.storeId === selectedStoreId)
+  const unmatchedExceptionStatuses = [...new Set(exceptionRecords
+    .map((exception) => String(exception.status || 'Unknown'))
+    .filter((status) => !storeExceptionStatusConfig.some((item) => item.value === status)))].sort()
+  const exceptionStatusSeries = [
+    ...storeExceptionStatusConfig,
+    ...unmatchedExceptionStatuses.map((value, index) => ({
+      value,
+      key: `additionalStatus${index}`,
+      label: value,
+      color: storeChartColors[index % storeChartColors.length],
+    })),
+  ]
+  const orderChartData = storeMetrics.map((metric, index) => ({
+    storeId: metric.storeId,
+    totalOrders: metric.totalOrders,
+    color: storeChartColors[index % storeChartColors.length],
+  }))
+  const complianceChartData = storeMetrics
+    .filter((metric) => metric.deliveredOrders > 0)
+    .map((metric) => ({
+      storeId: metric.storeId,
+      compliance: metric.slaCompliance,
+      onTimeDelivered: metric.onTimeDelivered,
+      deliveredOrders: metric.deliveredOrders,
+    }))
+  const exceptionChartData = storeMetrics.map((metric) => {
+    const item = { storeId: metric.storeId }
+    exceptionStatusSeries.forEach((series) => {
+      item[series.key] = metric.exceptionStatusCounts[series.value] || 0
+    })
+    return item
+  })
+  const timingChartData = storeMetrics.map((metric) => ({
+    storeId: metric.storeId,
+    averagePickingTime: metric.averagePickingTime,
+    pickingRecordCount: metric.pickingRecordCount,
+    averagePackingTime: metric.averagePackingTime,
+    packingRecordCount: metric.packingRecordCount,
+  }))
+  const hasTimingData = timingChartData.some((metric) => (
+    metric.pickingRecordCount > 0 || metric.packingRecordCount > 0
+  ))
+  const hasActiveFilters = Boolean(search || zoneFilter !== 'all' || statusFilter !== 'all')
+  const partialErrors = [
+    storesError && `Store records: ${storesError}`,
+    slaOrdersError && `Order and SLA analytics: ${slaOrdersError}`,
+    exceptionsError && `Exception analytics: ${exceptionsError}`,
+  ].filter(Boolean)
+
+  return (
+    <div className="stores-page">
+      <SectionHeading
+        eyebrow="FULFILLMENT NETWORK"
+        title="Store Performance"
+        description="Compare order flow, SLA outcomes and exception activity across your stores."
+      />
+
+      {partialErrors.length > 0 && (
+        <div className="stores-partial-warning" role="status">
+          <AlertCircle size={18} />
+          <div>
+            <strong>Some store analytics are unavailable</strong>
+            <span>Valid store metadata and metrics from other sources remain visible. Missing metrics are not estimated.</span>
+          </div>
+        </div>
+      )}
+
+      <div className="metric-grid stores-kpi-grid">
+        <MetricCard
+          title="Total Stores"
+          value={storesAvailable ? number(stores.length) : '—'}
+          subtitle={storesLoading ? 'Loading store records...' : storesError ? 'Store records unavailable' : 'Stores in the network'}
+          icon={Store}
+          tone="blue"
+        />
+        <MetricCard
+          title="Total Orders"
+          value={ordersAvailable ? number(orderRecords.length) : '—'}
+          subtitle={ordersAvailable ? 'Orders across all stores' : slaOrdersLoading ? 'Loading order records...' : 'Order records unavailable'}
+          icon={Package}
+          tone="teal"
+        />
+        <MetricCard
+          title="SLA Compliance"
+          value={ordersAvailable ? percent(totalSlaCompliance) : '—'}
+          subtitle={ordersAvailable ? `${number(onTimeDelivered.length)} on time / ${number(deliveredOrders.length)} delivered` : 'Order records unavailable'}
+          icon={CheckCircle2}
+          tone="amber"
+        />
+        <MetricCard
+          title="Unresolved Exceptions"
+          value={exceptionsAvailable ? number(unresolvedExceptions) : '—'}
+          subtitle={exceptionsAvailable ? 'Not Resolved or Closed' : exceptionsLoading ? 'Loading exception records...' : 'Exception records unavailable'}
+          icon={AlertTriangle}
+          tone="coral"
+        />
       </div>
-      {stores.length === 0 && <section className="panel empty-cell">No store data returned by the API.</section>}
-    </>
+
+      <div className="stores-analytics-grid">
+        <section className="panel stores-chart-panel">
+          <div className="stores-panel-heading">
+            <span className="stores-panel-icon blue"><Package size={17} /></span>
+            <div><h3>Order Volume by Store</h3><p>Order records grouped by store ID.</p></div>
+          </div>
+          <div className="stores-chart-body">
+            <StoreChartState
+              loading={storesLoading || slaOrdersLoading}
+              error={storesError ? `Store metadata unavailable: ${storesError}` : slaOrdersError ? `Order data unavailable: ${slaOrdersError}` : ''}
+              empty={!storesLoading && !storesError && !slaOrdersLoading && !slaOrdersError && orderRecords.length === 0}
+              emptyMessage="No order records are available for comparison."
+            >
+              <div className="stores-chart-container">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={orderChartData} layout="vertical" margin={{ top: 5, right: 20, bottom: 5, left: 3 }}>
+                    <CartesianGrid horizontal={false} stroke="#e5ebf2" strokeDasharray="3 3" />
+                    <XAxis type="number" tickLine={false} axisLine={false} tick={{ fill: '#78879a', fontSize: 11 }} />
+                    <YAxis type="category" dataKey="storeId" width={55} tickLine={false} axisLine={false} tick={{ fill: '#42556e', fontSize: 11, fontWeight: 700 }} />
+                    <Tooltip formatter={(value) => [number(value), 'Orders']} contentStyle={{ borderRadius: 10, borderColor: '#dce4ee' }} />
+                    <Bar dataKey="totalOrders" name="Orders" radius={[0, 6, 6, 0]} maxBarSize={24}>
+                      {orderChartData.map((item) => <Cell key={item.storeId} fill={item.color} />)}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </StoreChartState>
+          </div>
+        </section>
+
+        <section className="panel stores-chart-panel">
+          <div className="stores-panel-heading">
+            <span className="stores-panel-icon amber"><CheckCircle2 size={17} /></span>
+            <div><h3>SLA Compliance by Store</h3><p>On-time delivered orders divided by delivered orders.</p></div>
+          </div>
+          <div className="stores-chart-body">
+            <StoreChartState
+              loading={storesLoading || slaOrdersLoading}
+              error={storesError ? `Store metadata unavailable: ${storesError}` : slaOrdersError ? `Order/SLA data unavailable: ${slaOrdersError}` : ''}
+              empty={!storesLoading && !storesError && !slaOrdersLoading && !slaOrdersError && complianceChartData.length === 0}
+              emptyMessage="No delivered orders are available to calculate compliance."
+            >
+              <div className="stores-chart-container">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={complianceChartData} layout="vertical" margin={{ top: 5, right: 30, bottom: 5, left: 3 }}>
+                    <CartesianGrid horizontal={false} stroke="#e5ebf2" strokeDasharray="3 3" />
+                    <XAxis type="number" domain={[0, 100]} tickFormatter={(value) => `${value}%`} tickLine={false} axisLine={false} tick={{ fill: '#78879a', fontSize: 11 }} />
+                    <YAxis type="category" dataKey="storeId" width={55} tickLine={false} axisLine={false} tick={{ fill: '#42556e', fontSize: 11, fontWeight: 700 }} />
+                    <Tooltip
+                      formatter={(value, _name, item) => [
+                        `${Number(value).toFixed(2)}% (${item?.payload?.onTimeDelivered ?? 0}/${item?.payload?.deliveredOrders ?? 0} delivered)`,
+                        'On-time / delivered',
+                      ]}
+                      contentStyle={{ borderRadius: 10, borderColor: '#dce4ee' }}
+                    />
+                    <Bar dataKey="compliance" name="SLA compliance" fill="#F3A64A" radius={[0, 6, 6, 0]} maxBarSize={24} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </StoreChartState>
+          </div>
+          <p className="stores-chart-footnote">Stores with zero delivered orders show no percentage.</p>
+        </section>
+
+        <section className="panel stores-chart-panel">
+          <div className="stores-panel-heading">
+            <span className="stores-panel-icon coral"><AlertTriangle size={17} /></span>
+            <div><h3>Exceptions by Store</h3><p>Actual exception counts split by current status.</p></div>
+          </div>
+          <div className="stores-chart-body">
+            <StoreChartState
+              loading={storesLoading || exceptionsLoading}
+              error={storesError ? `Store metadata unavailable: ${storesError}` : exceptionsError ? `Exception data unavailable: ${exceptionsError}` : ''}
+              empty={!storesLoading && !storesError && !exceptionsLoading && !exceptionsError && exceptionRecords.length === 0}
+              emptyMessage="No exception records are available for comparison."
+            >
+              <div className="stores-chart-container stores-chart-container-tall">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={exceptionChartData} layout="vertical" margin={{ top: 3, right: 20, bottom: 5, left: 3 }}>
+                    <CartesianGrid horizontal={false} stroke="#e5ebf2" strokeDasharray="3 3" />
+                    <XAxis type="number" tickLine={false} axisLine={false} tick={{ fill: '#78879a', fontSize: 11 }} />
+                    <YAxis type="category" dataKey="storeId" width={55} tickLine={false} axisLine={false} tick={{ fill: '#42556e', fontSize: 11, fontWeight: 700 }} />
+                    <Tooltip formatter={(value, name) => [number(value), name]} contentStyle={{ borderRadius: 10, borderColor: '#dce4ee' }} />
+                    <Legend wrapperStyle={{ fontSize: 10, color: '#596b80' }} />
+                    {exceptionStatusSeries.map((series) => (
+                      <Bar key={series.key} dataKey={series.key} name={series.label} stackId="exceptions" fill={series.color} />
+                    ))}
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </StoreChartState>
+          </div>
+        </section>
+
+        <section className="panel stores-chart-panel">
+          <div className="stores-panel-heading">
+            <span className="stores-panel-icon violet"><Clock3 size={17} /></span>
+            <div><h3>Picking and Packing Time</h3><p>Average valid timestamp durations, in minutes.</p></div>
+          </div>
+          <div className="stores-chart-body">
+            <StoreChartState
+              loading={storesLoading || slaOrdersLoading}
+              error={storesError ? `Store metadata unavailable: ${storesError}` : slaOrdersError ? `Order data unavailable: ${slaOrdersError}` : ''}
+              empty={!storesLoading && !storesError && !slaOrdersLoading && !slaOrdersError && !hasTimingData}
+              emptyMessage="No valid picking or packing timestamp pairs are available."
+            >
+              <div className="stores-chart-container stores-chart-container-tall">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={timingChartData} layout="vertical" margin={{ top: 3, right: 24, bottom: 5, left: 3 }}>
+                    <CartesianGrid horizontal={false} stroke="#e5ebf2" strokeDasharray="3 3" />
+                    <XAxis type="number" unit=" min" tickLine={false} axisLine={false} tick={{ fill: '#78879a', fontSize: 11 }} />
+                    <YAxis type="category" dataKey="storeId" width={55} tickLine={false} axisLine={false} tick={{ fill: '#42556e', fontSize: 11, fontWeight: 700 }} />
+                    <Tooltip
+                      formatter={(value, name, item) => {
+                        const validCount = name === 'Picking'
+                          ? item?.payload?.pickingRecordCount
+                          : item?.payload?.packingRecordCount
+                        return [
+                          value === null || value === undefined
+                            ? 'Unavailable'
+                            : `${Number(value).toFixed(2)} min (${number(validCount)} valid)`,
+                          name,
+                        ]
+                      }}
+                      contentStyle={{ borderRadius: 10, borderColor: '#dce4ee' }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: 10, color: '#596b80' }} />
+                    <Bar dataKey="averagePickingTime" name="Picking" fill="#20B8A6" radius={[0, 5, 5, 0]} maxBarSize={18} />
+                    <Bar dataKey="averagePackingTime" name="Packing" fill="#7771E8" radius={[0, 5, 5, 0]} maxBarSize={18} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </StoreChartState>
+          </div>
+          <p className="stores-chart-footnote">Tooltips include the valid timestamp-pair count for each store and activity.</p>
+        </section>
+      </div>
+
+      <section className="panel stores-management-panel">
+        <div className="stores-management-heading">
+          <div><h3>Store Performance Register</h3><p>Search and compare store-level operating metrics.</p></div>
+          <span className="stores-match-count">{storesAvailable ? `${matchingMetrics.length} matching stores` : 'Store count unavailable'}</span>
+        </div>
+
+        <div className="stores-filter-row">
+          <label className="stores-search-box">
+            <Search size={16} />
+            <span>Search stores</span>
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search name, store ID, zone or pincode..."
+              aria-label="Search stores"
+            />
+          </label>
+          <label>
+            <span>Zone</span>
+            <select value={zoneFilter} onChange={(event) => setZoneFilter(event.target.value)} aria-label="Filter by zone">
+              <option value="all">All zones</option>
+              {zones.map((zone) => <option key={zone} value={zone}>{zone}</option>)}
+            </select>
+          </label>
+          <label>
+            <span>Status</span>
+            <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by store status">
+              <option value="all">All statuses</option>
+              {statuses.map((status) => <option key={status} value={status}>{status}</option>)}
+            </select>
+          </label>
+          <button
+            className="stores-clear-filters"
+            type="button"
+            onClick={() => {
+              setSearch('')
+              setZoneFilter('all')
+              setStatusFilter('all')
+            }}
+            disabled={!hasActiveFilters}
+          >
+            <RotateCcw size={14} /> Clear filters
+          </button>
+        </div>
+
+        {storesLoading ? (
+          <div className="stores-table-state" role="status"><RefreshCw className="spin" size={18} /> Loading store records...</div>
+        ) : storesError ? (
+          <div className="stores-table-state error" role="alert"><AlertCircle size={18} /> Store metadata unavailable: {storesError}</div>
+        ) : stores.length === 0 ? (
+          <div className="stores-table-state">No store data returned by the API.</div>
+        ) : matchingMetrics.length === 0 ? (
+          <div className="stores-table-state">No stores match the current search and filters.</div>
+        ) : (
+          <div className="stores-table-wrap">
+            <table className="stores-table">
+              <thead>
+                <tr>
+                  <th>Store Name</th>
+                  <th>Store ID</th>
+                  <th>Zone</th>
+                  <th>Store Status</th>
+                  <th>Total Orders</th>
+                  <th>Delivered Orders</th>
+                  <th>SLA Compliance</th>
+                  <th>Active Orders</th>
+                  <th>Breached Orders</th>
+                  <th>Total Exceptions</th>
+                  <th>Average Picking Time</th>
+                  <th>Average Packing Time</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {matchingMetrics.map((metric) => (
+                  <tr key={metric.storeId}>
+                    <td data-label="Store Name"><strong>{metric.store.store_name || metric.store.name || '—'}</strong></td>
+                    <td data-label="Store ID">{metric.storeId || '—'}</td>
+                    <td data-label="Zone">{metric.store.zone || '—'}</td>
+                    <td data-label="Store Status"><StoreStatusPill status={metric.store.status} /></td>
+                    <td data-label="Total Orders">{ordersAvailable ? number(metric.totalOrders) : '—'}</td>
+                    <td data-label="Delivered Orders">{ordersAvailable ? number(metric.deliveredOrders) : '—'}</td>
+                    <td data-label="SLA Compliance">{ordersAvailable ? percent(metric.slaCompliance) : '—'}</td>
+                    <td data-label="Active Orders">{ordersAvailable ? number(metric.activeOrders) : '—'}</td>
+                    <td data-label="Breached Orders">{ordersAvailable ? number(metric.breachedOrders) : '—'}</td>
+                    <td data-label="Total Exceptions">{exceptionsAvailable ? number(metric.totalExceptions) : '—'}</td>
+                    <td data-label="Average Picking Time">
+                      {ordersAvailable ? (
+                        <><strong>{metric.averagePickingTime === null ? '—' : `${metric.averagePickingTime.toFixed(2)} min`}</strong><small className="stores-valid-count">{number(metric.pickingRecordCount)} valid</small></>
+                      ) : '—'}
+                    </td>
+                    <td data-label="Average Packing Time">
+                      {ordersAvailable ? (
+                        <><strong>{metric.averagePackingTime === null ? '—' : `${metric.averagePackingTime.toFixed(2)} min`}</strong><small className="stores-valid-count">{number(metric.packingRecordCount)} valid</small></>
+                      ) : '—'}
+                    </td>
+                    <td data-label="Details">
+                      <button className="stores-detail-button" type="button" onClick={() => setSelectedStoreId(metric.storeId)} aria-label={`View ${metric.storeId} details`}>
+                        <Eye size={14} /> View
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {selectedMetric && (
+        <StoreDetailsDrawer
+          metric={selectedMetric}
+          ordersAvailable={ordersAvailable}
+          exceptionsAvailable={exceptionsAvailable}
+          onClose={() => setSelectedStoreId('')}
+        />
+      )}
+    </div>
   )
 }
 
@@ -1308,78 +1924,218 @@ function AssistantPage() {
   const [sources, setSources] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [hasAsked, setHasAsked] = useState(false)
 
-  async function handleAsk(event) {
-    event.preventDefault()
-    if (!query.trim() || loading) return
+  async function askQuestion() {
+    const trimmedQuery = query.trim()
+    if (trimmedQuery.length < 3 || loading) {
+      if (trimmedQuery.length < 3) setError('Enter at least 3 characters to ask a question.')
+      return
+    }
 
     setLoading(true)
+    setHasAsked(true)
     setError('')
     setAnswer('')
     setSources([])
 
     try {
-      const response = await askSopAssistant(query.trim())
-      setAnswer(response.data?.answer || 'The assistant returned no answer.')
-      setSources(response.data?.sources || [])
-    } catch (err) {
-      setError(err.response?.data?.detail || err.message || 'Unable to contact the SOP assistant.')
+      const response = await askSopAssistant(trimmedQuery)
+      setAnswer(typeof response.data?.answer === 'string' ? response.data.answer : '')
+      setSources(Array.isArray(response.data?.sources) ? response.data.sources : [])
+    } catch (requestError) {
+      setError(getApiErrorMessage(requestError, 'Unable to contact the SOP assistant.'))
     } finally {
       setLoading(false)
     }
   }
 
-  return (
-    <>
-      <SectionHeading eyebrow="KNOWLEDGE & DECISION SUPPORT" title="SOP AI Assistant" description="Ask operational questions and retrieve answers grounded in approved SOP sections." />
-      <section className="assistant-layout">
-        <div className="panel assistant-intro">
-          <span className="assistant-large-icon"><Bot size={28} /></span>
-          <h3>Operations Knowledge Assistant</h3>
-          <p>Ask a question about fulfillment, picking, packing, delivery delays or operational procedures. The backend retrieves relevant approved SOP sections and uses Gemini to generate an answer.</p>
-          <div className="assistant-note"><ShieldCheck size={17} /><span>Answers include retrieved source references. Verify recommendations with your authorized operations team before taking action.</span></div>
-          <div className="suggestion-list">
-            <span>Try asking:</span>
-            {[
-              'What should operations staff do when an order is delayed?',
-              'How should a picking delay be handled?',
-              'What should staff do when a rider is unavailable?',
-            ].map((item) => (
-              <button key={item} onClick={() => setQuery(item)}>{item}<ChevronRight size={15} /></button>
-            ))}
-          </div>
-        </div>
+  function handleAsk(event) {
+    event.preventDefault()
+    void askQuestion()
+  }
 
-        <div className="panel assistant-chat">
-          <div className="chat-title"><MessageSquareText size={18} /><div><strong>Ask the SOP Assistant</strong><small>Powered by your backend RAG pipeline</small></div></div>
-          <form onSubmit={handleAsk} className="question-form">
-            <textarea value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Type your operations question here..." rows="4" />
-            <button className="primary-button" type="submit" disabled={loading || !query.trim()}>
-              {loading ? <><RefreshCw className="spin" size={16} /> Searching SOPs...</> : <><Send size={16} /> Ask question</>}
-            </button>
-          </form>
-          {error && <div className="error-message"><AlertCircle size={17} />{error}</div>}
-          {answer && (
-            <div className="answer-area">
-              <div className="answer-heading"><Bot size={18} /><strong>Assistant response</strong></div>
-              <p className="answer-text">{answer}</p>
-              {sources.length > 0 && (
-                <div className="sources-area">
-                  <strong>Retrieved SOP sources</strong>
-                  {sources.map((source, index) => (
-                    <div className="source-item" key={source.section_id || source.id || index}>
-                      <ShieldCheck size={15} />
-                      <span>{source.section_id || source.sop_id || source.source || `Source ${index + 1}`}</span>
-                      {source.title && <small>{source.title}</small>}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+  const hasAnswer = answer.trim().length > 0
+  const canAsk = query.trim().length >= 3
+
+  return (
+    <div className="assistant-page">
+      <SectionHeading
+        eyebrow="KNOWLEDGE & DECISION SUPPORT"
+        title="SOP AI Assistant"
+        description="Find operational guidance grounded in approved SOP sections."
+      />
+
+      <section className="assistant-hero">
+        <div className="assistant-hero-copy">
+          <span className="assistant-hero-kicker"><Sparkles size={14} /> OPERATIONS KNOWLEDGE WORKSPACE</span>
+          <h3>Ask with confidence. Verify with the source.</h3>
+          <p>Explore approved operational procedures and review the SOP sections retrieved for each answer.</p>
+        </div>
+        <div className="assistant-hero-icon" aria-hidden="true"><Bot size={30} /></div>
+        <div className="assistant-prototype-note">
+          <ShieldCheck size={17} />
+          <span>Prototype guidance uses synthetic SOP content. Confirm procedures with your authorized operations team.</span>
         </div>
       </section>
-    </>
+
+      <section className="assistant-workspace-grid">
+        <div className="panel assistant-composer">
+          <div className="assistant-panel-heading">
+            <span className="assistant-panel-icon teal"><MessageSquareText size={17} /></span>
+            <div>
+              <h3>Ask an operations question</h3>
+              <p>Your question is matched against approved SOP sections.</p>
+            </div>
+          </div>
+          <form onSubmit={handleAsk} className="assistant-question-form">
+            <label htmlFor="assistant-question">Your question</label>
+            <textarea
+              id="assistant-question"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                if (error) setError('')
+              }}
+              placeholder="For example: What should staff do when an order is delayed?"
+              rows={4}
+              minLength={3}
+              maxLength={1000}
+              aria-describedby="assistant-question-help"
+            />
+            <div className="assistant-composer-footer">
+              <span id="assistant-question-help">
+                {query.trim().length < 3
+                  ? 'Enter at least 3 characters.'
+                  : 'Ask about a procedure, exception, or fulfillment stage.'}
+                <small>{query.length}/1000</small>
+              </span>
+              <button className="assistant-submit-button" type="submit" disabled={loading || !canAsk}>
+                {loading
+                  ? <><RefreshCw className="assistant-spinner" size={16} /> Searching SOPs</>
+                  : <><Send size={16} /> Ask assistant</>}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <aside className="panel assistant-suggestions">
+          <div className="assistant-panel-heading">
+            <span className="assistant-panel-icon violet"><BookOpen size={17} /></span>
+            <div>
+              <h3>Suggested questions</h3>
+              <p>Select one to fill the composer.</p>
+            </div>
+          </div>
+          <div className="assistant-suggestion-list">
+            {suggestedSopQuestions.map((item, index) => (
+              <button
+                className="assistant-suggestion-card"
+                key={item}
+                type="button"
+                onClick={() => {
+                  setQuery(item)
+                  setError('')
+                }}
+              >
+                <span className="assistant-suggestion-number">0{index + 1}</span>
+                <span>{item}</span>
+                <ChevronRight size={16} />
+              </button>
+            ))}
+          </div>
+        </aside>
+
+        <section className="panel assistant-response" aria-live="polite">
+          <div className="assistant-panel-heading assistant-response-heading">
+            <span className="assistant-panel-icon blue"><Bot size={17} /></span>
+            <div>
+              <h3>Assistant response</h3>
+              <p>Answer content is returned by the SOP assistant.</p>
+            </div>
+            <span className={`assistant-response-status${loading ? ' is-loading' : ''}${hasAnswer ? ' is-ready' : ''}`}>
+              {loading ? 'Working' : hasAnswer ? 'Response ready' : error ? 'Request issue' : 'Ready'}
+            </span>
+          </div>
+
+          {loading ? (
+            <div className="assistant-state assistant-loading-state">
+              <RefreshCw className="assistant-large-spinner" size={25} />
+              <strong>Searching approved SOP sections</strong>
+              <span>Retrieving relevant guidance and preparing the response.</span>
+            </div>
+          ) : error ? (
+            <div className="assistant-error-state" role="alert">
+              <span className="assistant-error-icon"><AlertCircle size={18} /></span>
+              <div>
+                <strong>We couldn’t complete that request</strong>
+                <p>{error}</p>
+                <button type="button" onClick={() => void askQuestion()} disabled={!canAsk}>
+                  <RotateCcw size={14} /> Try again
+                </button>
+              </div>
+            </div>
+          ) : hasAnswer ? (
+            <div className="assistant-markdown">
+              <Suspense fallback={<div className="assistant-markdown-loading" role="status">Formatting response...</div>}>
+                <ReactMarkdown skipHtml>{answer}</ReactMarkdown>
+              </Suspense>
+            </div>
+          ) : hasAsked ? (
+            <div className="assistant-state assistant-empty-answer">
+              <AlertCircle size={21} />
+              <strong>No answer text was returned.</strong>
+              <span>No content has been added beyond the backend response.</span>
+            </div>
+          ) : (
+            <div className="assistant-state assistant-welcome-state">
+              <span className="assistant-welcome-icon"><Sparkles size={19} /></span>
+              <strong>Your SOP guidance will appear here</strong>
+              <span>Enter a question or choose a suggested prompt to get started.</span>
+            </div>
+          )}
+        </section>
+
+        {hasAsked && !loading && !error && (
+          <section className="assistant-sources">
+            <div className="assistant-panel-heading">
+              <span className="assistant-panel-icon green"><FileText size={17} /></span>
+              <div>
+                <h3>Retrieved SOP sources</h3>
+                <p>Source numbers match the response citations by order.</p>
+              </div>
+            </div>
+            {sources.length > 0 ? (
+              <div className="assistant-source-grid">
+                {sources.map((source, index) => (
+                  <article
+                    className="assistant-source-card"
+                    key={`${source.document_id || 'source'}-${source.section || 'section'}-${index}`}
+                  >
+                    <div className="assistant-source-card-top">
+                      <span>Source {index + 1}</span>
+                      {source.document_id && <code>{source.document_id}</code>}
+                    </div>
+                    {source.title && <h4>{source.title}</h4>}
+                    <div className="assistant-source-details">
+                      {source.section && <span><small>Section</small><strong>{source.section}</strong></span>}
+                      {typeof source.distance === 'number' && Number.isFinite(source.distance) && (
+                        <span><small>Retrieval distance</small><strong>{source.distance.toFixed(4)}</strong></span>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <div className="assistant-no-sources">
+                <ShieldCheck size={17} />
+                <span>No SOP source references were returned for this answer.</span>
+              </div>
+            )}
+          </section>
+        )}
+      </section>
+    </div>
   )
 }
 
@@ -1391,6 +2147,8 @@ function App() {
   const [exceptionsLoading, setExceptionsLoading] = useState(true)
   const [exceptionsError, setExceptionsError] = useState('')
   const [stores, setStores] = useState([])
+  const [storesLoading, setStoresLoading] = useState(true)
+  const [storesError, setStoresError] = useState('')
   const [slaOrders, setSlaOrders] = useState(null)
   const [slaOrdersLoading, setSlaOrdersLoading] = useState(true)
   const [slaOrdersError, setSlaOrdersError] = useState('')
@@ -1446,18 +2204,39 @@ function App() {
         }
       })
 
+    const storesRequest = getStores()
+      .then((response) => {
+        if (isMounted) {
+          setStores(getArray(response.data))
+          setStoresError('')
+        }
+        return response
+      })
+      .catch((err) => {
+        if (!isMounted) throw err
+
+        const message = getApiErrorMessage(err, 'Could not load store records.')
+        setStoresError(message)
+        setError(message)
+        throw err
+      })
+      .finally(() => {
+        if (isMounted) {
+          setStoresLoading(false)
+        }
+      })
+
     Promise.all([
       getKpis(),
       getSlaSummary(),
       exceptionsRequest,
-      getStores(),
+      storesRequest,
     ])
       .then((results) => {
         if (!isMounted) return
 
         setKpis(results[0].data)
         setSla(results[1].data)
-        setStores(getArray(results[3].data))
       })
       .catch((err) => {
         if (!isMounted) return
@@ -1575,7 +2354,19 @@ function App() {
                   onRefresh={refreshExceptions}
                 />
               )}
-              {activePage === 'stores' && <StoresPage stores={stores} />}
+              {activePage === 'stores' && (
+                <StoresPage
+                  stores={stores}
+                  storesLoading={storesLoading}
+                  storesError={storesError}
+                  slaOrders={slaOrders}
+                  slaOrdersLoading={slaOrdersLoading}
+                  slaOrdersError={slaOrdersError}
+                  exceptions={exceptions}
+                  exceptionsLoading={exceptionsLoading}
+                  exceptionsError={exceptionsError}
+                />
+              )}
               {activePage === 'assistant' && <AssistantPage />}
             </>
           )}
