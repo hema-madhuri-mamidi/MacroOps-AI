@@ -76,7 +76,7 @@ def get_collection():
 # 4. CONNECT TO GEMINI
 # --------------------------------------------------
 
-def get_gemini_client():
+def get_gemini_client(timeout_ms: int = 90000):
 
     api_key = os.getenv("GEMINI_API_KEY")
 
@@ -88,7 +88,7 @@ def get_gemini_client():
     return genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
-            timeout=90000
+            timeout=timeout_ms
         ),
     )
 
@@ -203,6 +203,37 @@ def search_sop_semantic(
     top_k: int = 5
 ):
 
+    _validate_sop_query(query, top_k)
+
+    collection = get_collection()
+
+    if collection.count() == 0:
+        raise ValueError(
+            "SOP vector store is empty. Build it first."
+        )
+
+    return _query_sop_collection(collection, query, top_k)
+
+
+def search_sop_semantic_readonly(
+    query: str,
+    top_k: int = 5,
+):
+    """Fail closed because the installed persistent client is not read-only."""
+    _validate_sop_query(query, top_k)
+    database_file = DB_DIRECTORY / "chroma.sqlite3"
+    if not DB_DIRECTORY.is_dir() or not database_file.is_file():
+        return []
+    if database_file.stat().st_size == 0:
+        return []
+
+    raise RuntimeError(
+        "Safe read-only retrieval is unavailable with the installed "
+        "Chroma persistent client; refusing to initialize it."
+    )
+
+
+def _validate_sop_query(query: str, top_k: int) -> None:
     if not query or not query.strip():
         raise ValueError(
             "Search query cannot be empty"
@@ -213,13 +244,8 @@ def search_sop_semantic(
             "top_k must be between 1 and 20"
         )
 
-    collection = get_collection()
 
-    if collection.count() == 0:
-        raise ValueError(
-            "SOP vector store is empty. Build it first."
-        )
-
+def _query_sop_collection(collection, query: str, top_k: int):
     model = get_embedding_model()
 
     # Convert user question into an embedding.

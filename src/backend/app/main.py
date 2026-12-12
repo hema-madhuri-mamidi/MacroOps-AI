@@ -15,6 +15,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from src.backend.app.copilot import build_operational_evidence
+from src.backend.app.copilot_explanation import explain_operational_evidence
 
 from src.backend.app.exceptions import (
     initialize_exception_store,
@@ -182,6 +183,79 @@ def analyze_copilot(request: CopilotAnalysisRequest):
     )
 
     return result
+
+
+@app.post("/api/copilot/explain")
+def explain_copilot(request: CopilotAnalysisRequest):
+    if request.scope == "network" and request.scope_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="scope_id must be omitted for network scope",
+        )
+    if request.scope != "network" and (
+        request.scope_id is None or not request.scope_id.strip()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"scope_id is required for {request.scope} scope",
+        )
+
+    datasets = get_datasets()
+    scope_identifier = {
+        "store": ("stores", "store_id"),
+        "order": ("orders", "order_id"),
+        "exception": ("exceptions", "exception_id"),
+    }.get(request.scope)
+    if scope_identifier is not None:
+        dataset_name, id_column = scope_identifier
+        if dataset_name not in datasets:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Required dataset '{dataset_name}' is unavailable; "
+                    f"cannot validate {request.scope} scope ID."
+                ),
+            )
+        dataset = datasets[dataset_name]
+        if not isinstance(dataset, pd.DataFrame):
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Required dataset '{dataset_name}' is not a valid "
+                    f"tabular dataset; cannot validate {request.scope} scope ID."
+                ),
+            )
+        if id_column not in dataset.columns:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Dataset '{dataset_name}' is missing required "
+                    f"identifier column '{id_column}'."
+                ),
+            )
+        normalized_ids = (
+            dataset[id_column]
+            .astype("string")
+            .str.strip()
+            .str.casefold()
+        )
+        if not normalized_ids.eq(
+            request.scope_id.strip().casefold()
+        ).fillna(False).any():
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"No matching {request.scope} record was found "
+                    f"for scope_id '{request.scope_id}'"
+                ),
+            )
+
+    evidence = build_operational_evidence(
+        scope=request.scope,
+        scope_id=request.scope_id,
+        datasets=datasets,
+    )
+    return explain_operational_evidence(evidence, datasets)
 
 
 @app.get("/api/stores")
