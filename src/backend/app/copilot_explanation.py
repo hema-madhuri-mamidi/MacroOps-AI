@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 import pandas as pd
@@ -23,6 +24,8 @@ from src.backend.app.rag_engine import (
     DEFAULT_GEMINI_MODEL,
     get_gemini_client,
 )
+
+logger = logging.getLogger(__name__)
 
 INTERACTIVE_TIMEOUT_ENV = "COPILOT_GEMINI_TIMEOUT_MS"
 # Keep the default responsive while allowing bounded local/API latency tuning.
@@ -79,7 +82,9 @@ class CopilotExplanationDraft(BaseModel):
     key_findings: list[IndexedEvidenceSelection] = Field(max_length=10)
     possible_causes: list[IndexedEvidenceSelection] = Field(max_length=10)
     recommended_next_steps: list[RecommendedStepDraft] = Field(max_length=5)
-    uncertainty_indices: list[int] = Field(max_length=10)
+    uncertainty_indices: list[Annotated[int, Field(ge=0)]] = Field(
+        max_length=10
+    )
 
 
 class GroundingValidationError(ValueError):
@@ -88,6 +93,203 @@ class GroundingValidationError(ValueError):
 
 class SOPRetrievalError(RuntimeError):
     pass
+
+
+def _gemini_response_json_schema() -> dict[str, Any]:
+    schema = CopilotExplanationDraft.model_json_schema()
+
+    def remove_length_constraints(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: remove_length_constraints(item)
+                for key, item in value.items()
+                if key not in {"minLength", "maxLength"}
+            }
+        if isinstance(value, list):
+            return [remove_length_constraints(item) for item in value]
+        return value
+
+    projected = remove_length_constraints(schema)
+    if not isinstance(projected, dict):
+        raise RuntimeError("Projected Gemini response schema is invalid.")
+    return projected
+
+
+def _classify_gemini_client_error(error: BaseException) -> str:
+    api_error_code = getattr(error, "code", None)
+    response = getattr(error, "response", None)
+    http_status = getattr(response, "status_code", None)
+    if (
+        api_error_code != 400
+        and http_status != 400
+    ):
+        return "unknown_client_error"
+
+    search_parts = []
+    for attribute in ("message", "status"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, str):
+            search_parts.append(value)
+
+    details = getattr(error, "details", None)
+    if isinstance(details, Mapping):
+        for key in ("message", "status"):
+            value = details.get(key)
+            if isinstance(value, str):
+                search_parts.append(value)
+        nested_error = details.get("error")
+        if isinstance(nested_error, Mapping):
+            for key in ("message", "status"):
+                value = nested_error.get(key)
+                if isinstance(value, str):
+                    search_parts.append(value)
+
+    search_text = " ".join(search_parts).casefold()
+
+    if (
+        "api key" in search_text
+        and any(
+            marker in search_text
+            for marker in (
+                "invalid",
+                "not valid",
+                "expired",
+                "missing",
+            )
+        )
+    ) or any(
+        marker in search_text
+        for marker in (
+            "api_key_invalid",
+            "authentication",
+            "unauthenticated",
+            "permission denied",
+            "permission_denied",
+        )
+    ):
+        return "authentication_error"
+
+    if (
+        "model" in search_text
+        and any(
+            marker in search_text
+            for marker in (
+                "not found",
+                "does not exist",
+            )
+        )
+    ) or (
+        "models/" in search_text
+        and "not found" in search_text
+    ):
+        return "model_not_found"
+
+    if (
+        any(
+            marker in search_text
+            for marker in (
+                "response_schema",
+                "response schema",
+                "responsejsonschema",
+                "response json schema",
+            )
+        )
+        and any(
+            marker in search_text
+            for marker in (
+                "invalid",
+                "unknown",
+                "not supported",
+                "unsupported",
+                "not allowed",
+                "not permitted",
+            )
+        )
+    ):
+        return "response_schema_unsupported"
+
+    if (
+        "model" in search_text
+        and any(
+            marker in search_text
+            for marker in (
+                "not supported",
+                "unsupported",
+                "does not support",
+            )
+        )
+    ) or "unsupported model" in search_text:
+        return "model_not_supported"
+
+    if (
+        any(
+            marker in search_text
+            for marker in (
+                "prompt is too long",
+                "prompt too long",
+                "too many tokens",
+                "request too large",
+                "context length exceeded",
+                "maximum context",
+            )
+        )
+        or (
+            "input token" in search_text
+            and "exceed" in search_text
+        )
+    ):
+        return "prompt_too_long"
+
+    if any(
+        marker in search_text
+        for marker in (
+            "invalid argument",
+            "invalid_argument",
+            "invalid request",
+            "bad request",
+            "malformed",
+            "unknown field",
+            "must be set",
+        )
+    ):
+        return "invalid_request"
+
+    return "unknown_client_error"
+
+
+def _log_gemini_failure(stage: str, error: BaseException) -> None:
+    diagnostic: dict[str, Any] = {
+        "failure_stage": stage,
+        "exception_class": type(error).__name__,
+    }
+
+    api_error_code = getattr(error, "code", None)
+    if isinstance(api_error_code, int) and not isinstance(api_error_code, bool):
+        diagnostic["gemini_api_error_code"] = api_error_code
+
+    response = getattr(error, "response", None)
+    http_status = getattr(response, "status_code", None)
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        diagnostic["http_status"] = http_status
+    elif isinstance(api_error_code, int) and not isinstance(
+        api_error_code,
+        bool,
+    ):
+        diagnostic["http_status"] = api_error_code
+    diagnostic["classification_category"] = (
+        _classify_gemini_client_error(error)
+    )
+
+    logger.error(
+        "Copilot Gemini failure | failure_stage=%s exception_class=%s "
+        "gemini_api_error_code=%s http_status=%s classification_category=%s",
+        diagnostic["failure_stage"],
+        diagnostic["exception_class"],
+        diagnostic.get("gemini_api_error_code"),
+        diagnostic.get("http_status"),
+        diagnostic["classification_category"],
+        extra=diagnostic,
+    )
 
 
 def explain_operational_evidence(
@@ -125,25 +327,43 @@ def explain_operational_evidence(
         )
 
     try:
+        model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        contents = _build_prompt(evidence, sop_matches)
+    except ValueError as error:
+        _log_gemini_failure("prompt_construction", error)
+        client.close()
+        return _unavailable_response(evidence, "gemini_error")
+
+    try:
+        config = types.GenerateContentConfig(
+            temperature=0,
+            response_mime_type="application/json",
+            response_json_schema=_gemini_response_json_schema(),
+        )
+    except ValueError as error:
+        _log_gemini_failure("request_configuration", error)
+        client.close()
+        return _unavailable_response(evidence, "gemini_error")
+
+    try:
         response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
-            contents=_build_prompt(evidence, sop_matches),
-            config=types.GenerateContentConfig(
-                temperature=0,
-                response_mime_type="application/json",
-                response_schema=CopilotExplanationDraft,
-            ),
+            model=model,
+            contents=contents,
+            config=config,
         )
     except (TimeoutError, httpx.TimeoutException):
         return _unavailable_response(evidence, "gemini_timeout")
-    except httpx.TransportError:
+    except httpx.TransportError as error:
+        _log_gemini_failure("generate_content", error)
         return _unavailable_response(evidence, "gemini_error")
     except GoogleAuthTransportError:
         return _unavailable_response(evidence, "gemini_transport_error")
     except APIError as error:
+        _log_gemini_failure("generate_content", error)
         code = "gemini_timeout" if error.code in {408, 504} else "gemini_error"
         return _unavailable_response(evidence, code)
-    except ValueError:
+    except ValueError as error:
+        _log_gemini_failure("generate_content", error)
         return _unavailable_response(evidence, "gemini_error")
     finally:
         client.close()
@@ -486,14 +706,18 @@ def _build_grounded_response(
         for selection in draft.key_findings
     ]
     possible_causes = [
-        _select_source_item(
+        _select_possible_cause(
+            evidence.get("scope"),
             possible_explanations,
             selection,
             valid_evidence,
         )
         for selection in draft.possible_causes
     ]
-    if any(index >= len(insufficient) for index in draft.uncertainty_indices):
+    if any(
+        index < 0 or index >= len(insufficient)
+        for index in draft.uncertainty_indices
+    ):
         raise GroundingValidationError
 
     allowed_sops = {
@@ -603,6 +827,80 @@ def _select_source_item(
     ):
         raise GroundingValidationError
     return dict(source_item)
+
+
+def _possible_cause_matches_scope(
+    scope: Any,
+    source_item: Mapping[str, Any],
+) -> bool:
+    if not isinstance(scope, Mapping):
+        return False
+
+    scope_type = _normalized_text(scope.get("type")).casefold()
+    scope_id = _normalized_text(scope.get("id")).casefold()
+    if scope_type == "network":
+        return True
+    if scope_type not in {"order", "store", "exception"} or not scope_id:
+        return False
+
+    field_name = {
+        "order": "order_id",
+        "store": "store_id",
+        "exception": "exception_id",
+    }[scope_type]
+    identities = set()
+
+    source_identity = _normalized_text(source_item.get(field_name)).casefold()
+    if source_identity:
+        identities.add(source_identity)
+
+    references = source_item.get("evidence", [])
+    if not isinstance(references, (list, tuple)):
+        return False
+
+    for reference in references:
+        if not isinstance(reference, Mapping):
+            continue
+        fields = reference.get("fields")
+        if isinstance(fields, Mapping):
+            reference_identity = _normalized_text(
+                fields.get(field_name)
+            ).casefold()
+            if reference_identity:
+                identities.add(reference_identity)
+
+        dataset = _normalized_text(reference.get("dataset")).casefold()
+        record_id = _normalized_text(reference.get("record_id")).casefold()
+        if (
+            record_id
+            and (
+                (scope_type == "order" and dataset == "orders")
+                or (scope_type == "store" and dataset == "stores")
+                or (
+                    scope_type == "exception"
+                    and dataset == "exceptions"
+                )
+            )
+        ):
+            identities.add(record_id)
+
+    return bool(identities) and identities == {scope_id}
+
+
+def _select_possible_cause(
+    scope: Any,
+    source_items: Sequence[Mapping[str, Any]],
+    selection: IndexedEvidenceSelection,
+    valid_evidence: set[str],
+) -> dict[str, Any]:
+    source_item = _select_source_item(
+        source_items,
+        selection,
+        valid_evidence,
+    )
+    if not _possible_cause_matches_scope(scope, source_item):
+        raise GroundingValidationError
+    return source_item
 
 
 def _is_complete_sop_unit(candidate: str, source: str) -> bool:

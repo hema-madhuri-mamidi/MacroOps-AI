@@ -30,6 +30,33 @@ export const resolveException = (exceptionId, resolution) =>
     resolution,
   })
 
+export const buildCopilotPayload = (scope, scopeId) => {
+  const payload = { scope }
+
+  if (scope !== 'network') {
+    payload.scope_id = scopeId
+  }
+
+  return payload
+}
+
+export const analyzeCopilot = (scope, scopeId, config = {}) =>
+  api.post(
+    '/api/copilot/analyze',
+    buildCopilotPayload(scope, scopeId),
+    config,
+  )
+
+export const explainCopilot = (scope, scopeId, config = {}) =>
+  api.post(
+    '/api/copilot/explain',
+    buildCopilotPayload(scope, scopeId),
+    {
+      ...config,
+      timeout: 35000,
+    },
+  )
+
 export const askSopAssistant = (query) =>
   api.post('/api/sop/ask', {
     query,

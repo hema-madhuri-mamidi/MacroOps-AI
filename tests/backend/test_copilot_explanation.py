@@ -1,11 +1,14 @@
 import json
+import logging
 
 import httpx
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from google import genai
 from google.auth.exceptions import TransportError as GoogleAuthTransportError
-from google.genai.errors import ServerError
+from google.genai import models
+from google.genai.errors import ClientError, ServerError
 
 from src.backend.app import copilot_explanation, main
 from src.backend.app import rag_engine
@@ -196,6 +199,188 @@ def test_valid_structured_output_is_grounded(
     assert result["data_context"] == evidence["data_context"]
     assert client.models.config.response_mime_type == "application/json"
     assert client.closed
+
+
+def test_gemini_response_schema_projection_preserves_constraints():
+    original = (
+        copilot_explanation.CopilotExplanationDraft.model_json_schema()
+    )
+    projected = copilot_explanation._gemini_response_json_schema()
+
+    assert original["$defs"]["RecommendedStepDraft"]["properties"]["step"][
+        "minLength"
+    ] == 1
+    assert original["$defs"]["RecommendedStepDraft"]["properties"]["step"][
+        "maxLength"
+    ] == 1000
+    assert "minLength" not in projected["$defs"]["RecommendedStepDraft"][
+        "properties"
+    ]["step"]
+    assert "maxLength" not in projected["$defs"]["RecommendedStepDraft"][
+        "properties"
+    ]["step"]
+
+    original_citations = original["$defs"]["RecommendedStepDraft"][
+        "properties"
+    ]["citations"]
+    projected_citations = projected["$defs"]["RecommendedStepDraft"][
+        "properties"
+    ]["citations"]
+    assert projected_citations["minItems"] == original_citations["minItems"]
+    assert projected["additionalProperties"] is False
+    assert projected["required"] == original["required"]
+    assert projected["properties"]["key_findings"]["maxItems"] == 10
+    assert projected["properties"]["possible_causes"]["maxItems"] == 10
+    assert projected["properties"]["recommended_next_steps"]["maxItems"] == 5
+    assert projected["properties"]["uncertainty_indices"]["maxItems"] == 10
+
+
+def test_gemini_config_uses_projected_json_schema(monkeypatch):
+    captured = {}
+
+    def capture_config(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        copilot_explanation.types,
+        "GenerateContentConfig",
+        capture_config,
+    )
+
+    config = copilot_explanation.types.GenerateContentConfig(
+        temperature=0,
+        response_mime_type="application/json",
+        response_json_schema=copilot_explanation._gemini_response_json_schema(),
+    )
+
+    assert config is not None
+    assert captured["response_mime_type"] == "application/json"
+    assert "response_schema" not in captured
+    assert captured["response_json_schema"] == (
+        copilot_explanation._gemini_response_json_schema()
+    )
+
+
+def test_sdk_request_conversion_accepts_projected_json_schema():
+    client = genai.Client(api_key="dummy-key")
+    try:
+        config = copilot_explanation.types.GenerateContentConfig(
+            temperature=0,
+            response_mime_type="application/json",
+            response_json_schema=(
+                copilot_explanation._gemini_response_json_schema()
+            ),
+        )
+        parameters = copilot_explanation.types._GenerateContentParameters(
+            model="gemini-3.5-flash-lite",
+            contents="test",
+            config=config,
+        )
+        request = models._GenerateContentParameters_to_mldev(
+            client._api_client,
+            parameters,
+        )
+
+        assert request["generationConfig"]["responseJsonSchema"] == (
+            copilot_explanation._gemini_response_json_schema()
+        )
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    ("step", "accepted"),
+    [
+        ("", False),
+        ("x" * 1001, False),
+        ("x" * 1000, True),
+    ],
+)
+def test_pydantic_step_constraints_remain_unchanged(step, accepted):
+    draft = {
+        "key_findings": [],
+        "possible_causes": [],
+        "recommended_next_steps": [{
+            "step": step,
+            "citations": [{
+                "document_id": "SOP_TEST",
+                "title": "Test",
+                "section": "S1",
+            }],
+        }],
+        "uncertainty_indices": [],
+    }
+
+    if accepted:
+        assert copilot_explanation.CopilotExplanationDraft.model_validate(draft)
+    else:
+        with pytest.raises(ValueError):
+            copilot_explanation.CopilotExplanationDraft.model_validate(draft)
+
+
+@pytest.mark.parametrize("index", [-1, -2])
+def test_pydantic_uncertainty_indices_reject_negatives(index):
+    draft = {
+        "key_findings": [],
+        "possible_causes": [],
+        "recommended_next_steps": [],
+        "uncertainty_indices": [index],
+    }
+
+    with pytest.raises(ValueError):
+        copilot_explanation.CopilotExplanationDraft.model_validate(draft)
+
+
+@pytest.mark.parametrize("index", [-1, -2, 1])
+def test_grounding_rejects_invalid_uncertainty_indices(
+    evidence,
+    service_datasets,
+    index,
+):
+    draft = copilot_explanation.CopilotExplanationDraft.model_construct(
+        key_findings=[],
+        possible_causes=[],
+        recommended_next_steps=[],
+        uncertainty_indices=[index],
+    )
+    valid_evidence = copilot_explanation._collect_valid_evidence_references(
+        evidence,
+        service_datasets,
+    )
+
+    with pytest.raises(copilot_explanation.GroundingValidationError):
+        copilot_explanation._build_grounded_response(
+            evidence,
+            draft,
+            valid_evidence,
+            [],
+        )
+
+
+def test_grounding_accepts_valid_uncertainty_index_zero(
+    evidence,
+    service_datasets,
+):
+    draft = copilot_explanation.CopilotExplanationDraft(
+        key_findings=[],
+        possible_causes=[],
+        recommended_next_steps=[],
+        uncertainty_indices=[0],
+    )
+    valid_evidence = copilot_explanation._collect_valid_evidence_references(
+        evidence,
+        service_datasets,
+    )
+
+    result = copilot_explanation._build_grounded_response(
+        evidence,
+        draft,
+        valid_evidence,
+        [],
+    )
+
+    assert result["uncertainties"][0] == evidence["insufficient_evidence"][0]
 
 
 def test_sop_metadata_matches_numeric_dataset_version(
@@ -548,6 +733,208 @@ def test_unknown_evidence_reference_is_rejected(
     assert result["evidence"] == evidence
 
 
+@pytest.mark.parametrize(
+    ("scope", "source_item", "accepted"),
+    [
+        (
+            {"type": "network", "id": None},
+            {"evidence": []},
+            True,
+        ),
+        (
+            {"type": "order", "id": "ORD_000002"},
+            {
+                "order_id": "ORD_000002",
+                "evidence": [{
+                    "dataset": "orders",
+                    "record_id": "ORD_000002",
+                    "fields": {"order_id": "ORD_000002"},
+                }],
+            },
+            True,
+        ),
+        (
+            {"type": "order", "id": "ORD_000002"},
+            {
+                "order_id": "ORD_000017",
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000004",
+                    "fields": {
+                        "exception_id": "EXC_000004",
+                        "order_id": "ORD_000017",
+                        "store_id": "ST006",
+                    },
+                }],
+            },
+            False,
+        ),
+        (
+            {"type": "order", "id": "ORD_000002"},
+            {
+                "order_id": "ORD_000002",
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000004",
+                    "fields": {
+                        "exception_id": "EXC_000004",
+                        "order_id": "ORD_000017",
+                    },
+                }],
+            },
+            False,
+        ),
+        (
+            {"type": "store", "id": "ST003"},
+            {
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000002",
+                    "fields": {
+                        "exception_id": "EXC_000002",
+                        "store_id": "ST003",
+                    },
+                }],
+            },
+            True,
+        ),
+        (
+            {"type": "store", "id": "ST003"},
+            {
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000004",
+                    "fields": {
+                        "exception_id": "EXC_000004",
+                        "store_id": "ST006",
+                    },
+                }],
+            },
+            False,
+        ),
+        (
+            {"type": "exception", "id": "EXC_000002"},
+            {
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000002",
+                    "fields": {
+                        "exception_id": "EXC_000002",
+                        "order_id": "ORD_000002",
+                    },
+                }],
+            },
+            True,
+        ),
+        (
+            {"type": "exception", "id": "EXC_000002"},
+            {
+                "evidence": [{
+                    "dataset": "exceptions",
+                    "record_id": "EXC_000004",
+                    "fields": {
+                        "exception_id": "EXC_000004",
+                        "order_id": "ORD_000017",
+                    },
+                }],
+            },
+            False,
+        ),
+        (
+            {"type": "order", "id": None},
+            {"order_id": "ORD_000002", "evidence": []},
+            False,
+        ),
+    ],
+)
+def test_possible_cause_scope_validation(scope, source_item, accepted):
+    assert (
+        copilot_explanation._possible_cause_matches_scope(
+            scope,
+            source_item,
+        )
+        is accepted
+    )
+
+
+def test_unrelated_possible_cause_is_rejected_for_order_scope(
+    evidence,
+    service_datasets,
+    monkeypatch,
+):
+    evidence["possible_explanations"] = [{
+        "type": "possible_explanation",
+        "code": "recorded_delay_exception",
+        "order_id": "ORD_000017",
+        "description": "Unrelated order explanation.",
+        "certainty": "possible",
+        "evidence": [{
+            "dataset": "exceptions",
+            "record_id": "EXC_000004",
+            "fields": {
+                "exception_id": "EXC_000004",
+                "order_id": "ORD_000017",
+                "store_id": "ST006",
+            },
+        }],
+    }]
+    service_datasets["exceptions"] = pd.DataFrame([{
+        "exception_id": "EXC_000004",
+        "order_id": "ORD_000017",
+        "store_id": "ST006",
+    }])
+    draft = _valid_draft(include_recommendation=False)
+    _patch_service(monkeypatch, draft)
+
+    result = explain_operational_evidence(evidence, service_datasets)
+
+    assert result["explanation_status"] == "unavailable"
+    assert result["error_code"] == "grounding_validation_failed"
+    assert result["possible_causes"] == []
+    assert result["evidence"] == evidence
+
+
+def test_actual_ord_000002_possible_causes_remain_valid(datasets):
+    from src.backend.app.copilot import build_operational_evidence
+
+    evidence = build_operational_evidence(
+        "order",
+        scope_id="ORD_000002",
+        datasets=datasets,
+    )
+    valid_evidence = copilot_explanation._collect_valid_evidence_references(
+        evidence,
+        datasets,
+    )
+    draft = copilot_explanation.CopilotExplanationDraft(
+        key_findings=[],
+        possible_causes=[
+            {"source_index": index}
+            for index in range(len(evidence["possible_explanations"]))
+        ],
+        recommended_next_steps=[],
+        uncertainty_indices=[],
+    )
+
+    result = copilot_explanation._build_grounded_response(
+        evidence,
+        draft,
+        valid_evidence,
+        [],
+    )
+
+    assert result["possible_causes"]
+    assert all(
+        cause["order_id"] == "ORD_000002"
+        for cause in result["possible_causes"]
+    )
+    assert all(
+        reference["record_id"] != "EXC_000004"
+        for cause in result["possible_causes"]
+        for reference in cause["evidence"]
+    )
+
+
 def test_invalid_json_and_malformed_output_fail_safely(
     evidence,
     service_datasets,
@@ -656,6 +1043,222 @@ def test_gemini_failures_preserve_evidence(
     assert result["evidence"] == evidence
     assert str(error) not in json.dumps(result)
     assert client.closed
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_code", "expected_stage"),
+    [
+        (
+            httpx.ConnectError("private transport details"),
+            "gemini_error",
+            "generate_content",
+        ),
+        (
+            ServerError(
+                503,
+                {"error": {"message": "private api details"}},
+            ),
+            "gemini_error",
+            "generate_content",
+        ),
+        (
+            ValueError("private value details"),
+            "gemini_error",
+            "generate_content",
+        ),
+    ],
+)
+def test_gemini_failure_diagnostic_logs_are_safe(
+    evidence,
+    service_datasets,
+    monkeypatch,
+    caplog,
+    error,
+    expected_code,
+    expected_stage,
+):
+    caplog.set_level(
+        logging.ERROR,
+        logger=copilot_explanation.logger.name,
+    )
+    client = _patch_service(monkeypatch, error=error)
+
+    result = explain_operational_evidence(evidence, service_datasets)
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == copilot_explanation.logger.name
+        and record.getMessage().startswith("Copilot Gemini failure |")
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.failure_stage == expected_stage
+    assert record.exception_class == type(error).__name__
+    assert record.classification_category == "unknown_client_error"
+    assert f"failure_stage={expected_stage}" in record.getMessage()
+    assert f"exception_class={type(error).__name__}" in record.getMessage()
+    assert "classification_category=unknown_client_error" in record.getMessage()
+    assert result["explanation_status"] == "unavailable"
+    assert result["error_code"] == expected_code
+    assert result["evidence"] == evidence
+    assert client.closed
+
+    if isinstance(error, ServerError):
+        assert record.gemini_api_error_code == 503
+        assert record.http_status == 503
+    else:
+        assert not hasattr(record, "gemini_api_error_code")
+        assert not hasattr(record, "http_status")
+
+    assert str(error) not in caplog.text
+    assert str(error) not in repr(record.__dict__)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_category"),
+    [
+        (
+            "Model gemini-test was not found",
+            "model_not_found",
+        ),
+        (
+            "Model gemini-test does not support generateContent",
+            "model_not_supported",
+        ),
+        (
+            "Invalid request: response_schema is not supported",
+            "response_schema_unsupported",
+        ),
+        (
+            "Invalid argument: malformed request",
+            "invalid_request",
+        ),
+        (
+            "INVALID_ARGUMENT",
+            "invalid_request",
+        ),
+        (
+            "API key not valid",
+            "authentication_error",
+        ),
+        (
+            "The prompt is too long",
+            "prompt_too_long",
+        ),
+        (
+            "Private unknown client details",
+            "unknown_client_error",
+        ),
+    ],
+)
+def test_gemini_client_error_categories(message, expected_category):
+    status = (
+        "UNKNOWN"
+        if expected_category == "unknown_client_error"
+        else "INVALID_ARGUMENT"
+    )
+    error = ClientError(
+        400,
+        {"error": {"message": message, "status": status}},
+    )
+
+    assert (
+        copilot_explanation._classify_gemini_client_error(error)
+        == expected_category
+    )
+
+
+def test_gemini_client_error_log_excludes_sensitive_details(
+    caplog,
+):
+    caplog.set_level(
+        logging.ERROR,
+        logger=copilot_explanation.logger.name,
+    )
+    error = ClientError(
+        400,
+        {
+            "error": {
+                "message": "API key not valid private-secret",
+                "details": "private response details",
+            },
+        },
+    )
+
+    copilot_explanation._log_gemini_failure("generate_content", error)
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == copilot_explanation.logger.name
+        and record.getMessage().startswith("Copilot Gemini failure |")
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.classification_category == "authentication_error"
+    assert "classification_category=authentication_error" in record.getMessage()
+    assert "private-secret" not in caplog.text
+    assert "private response details" not in caplog.text
+    assert str(error) not in caplog.text
+    assert str(error) not in repr(record.__dict__)
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "monkeypatch_target"),
+    [
+        ("prompt_construction", "_build_prompt"),
+        ("request_configuration", "GenerateContentConfig"),
+    ],
+)
+def test_pre_request_value_error_logs_correct_stage(
+    evidence,
+    service_datasets,
+    monkeypatch,
+    caplog,
+    failure_stage,
+    monkeypatch_target,
+):
+    caplog.set_level(
+        logging.ERROR,
+        logger=copilot_explanation.logger.name,
+    )
+    client = _patch_service(monkeypatch)
+
+    def fail(*args, **kwargs):
+        raise ValueError(f"private {failure_stage} details")
+
+    if monkeypatch_target == "_build_prompt":
+        monkeypatch.setattr(copilot_explanation, monkeypatch_target, fail)
+    else:
+        monkeypatch.setattr(
+            copilot_explanation.types,
+            monkeypatch_target,
+            fail,
+        )
+
+    result = explain_operational_evidence(evidence, service_datasets)
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == copilot_explanation.logger.name
+        and record.getMessage().startswith("Copilot Gemini failure |")
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.failure_stage == failure_stage
+    assert record.exception_class == "ValueError"
+    assert record.classification_category == "unknown_client_error"
+    assert f"failure_stage={failure_stage}" in record.getMessage()
+    assert "exception_class=ValueError" in record.getMessage()
+    assert "classification_category=unknown_client_error" in record.getMessage()
+    assert result["explanation_status"] == "unavailable"
+    assert result["error_code"] == "gemini_error"
+    assert result["evidence"] == evidence
+    assert client.closed
+    assert f"private {failure_stage} details" not in caplog.text
+    assert f"private {failure_stage} details" not in repr(record.__dict__)
 
 
 @pytest.mark.parametrize("scope", ["network", "store", "order", "exception"])
