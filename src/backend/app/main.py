@@ -12,10 +12,11 @@ from src.backend.app.data_loader import (
 from src.backend.app.kpis import calculate_kpis
 from typing import Literal
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 from src.backend.app.copilot import build_operational_evidence
 from src.backend.app.copilot_explanation import explain_operational_evidence
+from src.backend.app.regional import build_regional_cross_store
 
 from src.backend.app.exceptions import (
     initialize_exception_store,
@@ -264,6 +265,19 @@ def get_stores():
     stores = get_datasets()["stores"]
 
     return stores.fillna("").to_dict(orient="records")
+
+
+@app.get("/api/regional/cross-store")
+def regional_cross_store(
+    zone: str | None = None,
+    store_ids: list[str] | None = Query(default=None),
+):
+    return build_regional_cross_store(
+        datasets=get_datasets(),
+        exception_records=list_exceptions(),
+        zone=zone,
+        store_ids=store_ids,
+    )
 
 
 @app.get("/api/sla/summary")

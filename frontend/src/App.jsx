@@ -52,6 +52,7 @@ import {
   submitExceptionApproval,
 } from './api'
 import CopilotPage from './components/CopilotPage'
+import RegionalPage from './components/RegionalPage'
 import './App.css'
 
 const ReactMarkdown = lazy(() => import('react-markdown'))
@@ -61,6 +62,7 @@ const navigation = [
   { id: 'sla', label: 'SLA Monitoring', icon: Clock3 },
   { id: 'exceptions', label: 'Exceptions', icon: AlertTriangle },
   { id: 'stores', label: 'Store Performance', icon: Store },
+  { id: 'regional', label: 'Regional Intelligence', icon: Boxes },
   { id: 'copilot', label: 'Operational Copilot', icon: Sparkles },
   { id: 'assistant', label: 'SOP AI Assistant', icon: Bot },
 ]
@@ -2369,6 +2371,7 @@ function App() {
                   exceptionsError={exceptionsError}
                 />
               )}
+              {activePage === 'regional' && <RegionalPage />}
               {activePage === 'copilot' && (
                 <CopilotPage
                   stores={stores}

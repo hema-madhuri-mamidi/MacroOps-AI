@@ -14,6 +14,30 @@ export const getSlaSummary = () => api.get('/api/sla/summary')
 export const getSlaOrders = () => api.get('/api/sla/orders')
 export const getStores = () => api.get('/api/stores')
 export const getExceptions = () => api.get('/api/exceptions')
+export const getRegionalCrossStore = (filters = {}, config = {}) => {
+  const params = new URLSearchParams()
+
+  if (typeof filters.zone === 'string' && filters.zone.trim()) {
+    params.append('zone', filters.zone.trim())
+  }
+
+  const storeIds = Array.isArray(filters.store_ids)
+    ? filters.store_ids
+    : filters.store_ids
+      ? [filters.store_ids]
+      : []
+
+  storeIds.forEach((storeId) => {
+    const normalizedStoreId = String(storeId).trim()
+    if (normalizedStoreId) params.append('store_ids', normalizedStoreId)
+  })
+
+  return api.get('/api/regional/cross-store', {
+    ...config,
+    params,
+    paramsSerializer: (value) => value.toString(),
+  })
+}
 export const getExceptionDetails = (exceptionId) =>
   api.get(`/api/exceptions/${encodeURIComponent(exceptionId)}`)
 export const assignException = (exceptionId, assignedTo) =>
