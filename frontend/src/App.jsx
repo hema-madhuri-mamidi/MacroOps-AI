@@ -12,6 +12,7 @@ import {
   Clock3,
   Eye,
   FileText,
+  Gauge,
   LayoutDashboard,
   Menu,
   MessageSquareText,
@@ -53,6 +54,7 @@ import {
 } from './api'
 import CopilotPage from './components/CopilotPage'
 import RegionalPage from './components/RegionalPage'
+import SlaRiskPage from './components/SlaRiskPage'
 import './App.css'
 
 const ReactMarkdown = lazy(() => import('react-markdown'))
@@ -60,6 +62,7 @@ const ReactMarkdown = lazy(() => import('react-markdown'))
 const navigation = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'sla', label: 'SLA Monitoring', icon: Clock3 },
+  { id: 'sla-risk', label: 'SLA Risk Intelligence', icon: Gauge },
   { id: 'exceptions', label: 'Exceptions', icon: AlertTriangle },
   { id: 'stores', label: 'Store Performance', icon: Store },
   { id: 'regional', label: 'Regional Intelligence', icon: Boxes },
@@ -2350,6 +2353,7 @@ function App() {
                   slaOrdersError={slaOrdersError}
                 />
               )}
+              {activePage === 'sla-risk' && <SlaRiskPage />}
               {activePage === 'exceptions' && (
                 <ExceptionsPage
                   exceptions={exceptions}

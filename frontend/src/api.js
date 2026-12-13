@@ -12,6 +12,11 @@ const api = axios.create({
 export const getKpis = () => api.get('/api/kpis')
 export const getSlaSummary = () => api.get('/api/sla/summary')
 export const getSlaOrders = () => api.get('/api/sla/orders')
+export const getSlaPredictions = (asOf, config = {}) =>
+  api.get('/api/sla/predictions', {
+    ...config,
+    params: asOf ? { as_of: asOf } : undefined,
+  })
 export const getStores = () => api.get('/api/stores')
 export const getExceptions = () => api.get('/api/exceptions')
 export const getRegionalCrossStore = (filters = {}, config = {}) => {

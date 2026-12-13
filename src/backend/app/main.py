@@ -17,6 +17,10 @@ from pydantic import BaseModel, Field
 from src.backend.app.copilot import build_operational_evidence
 from src.backend.app.copilot_explanation import explain_operational_evidence
 from src.backend.app.regional import build_regional_cross_store
+from src.backend.app.sla_prediction import (
+    PROJECT_TIMEZONE,
+    build_sla_risk_intelligence,
+)
 
 from src.backend.app.exceptions import (
     initialize_exception_store,
@@ -299,6 +303,45 @@ def sla_orders(
         current_stage=current_stage,
         active_only=active_only,
     )
+
+
+def _prediction_as_of(datasets, requested_as_of):
+    if requested_as_of:
+        return requested_as_of
+
+    orders = datasets.get("orders")
+    if not isinstance(orders, pd.DataFrame):
+        return None
+    if "order_time" not in orders.columns:
+        return None
+
+    valid_order_times = []
+    for value in orders["order_time"]:
+        parsed = pd.to_datetime(value, errors="coerce")
+        if pd.isna(parsed):
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.tz_localize(PROJECT_TIMEZONE)
+        else:
+            parsed = parsed.tz_convert("UTC")
+        valid_order_times.append(parsed)
+
+    if not valid_order_times:
+        return None
+    return max(valid_order_times).tz_convert(
+        PROJECT_TIMEZONE
+    ).isoformat()
+
+
+@app.get("/api/sla/predictions")
+def sla_predictions(as_of: str | None = None):
+    datasets = get_datasets()
+    return build_sla_risk_intelligence(
+        datasets=datasets,
+        exception_records=list_exceptions(),
+        as_of=_prediction_as_of(datasets, as_of),
+    )
+
 
 def handle_exception_error(error: ValueError):
     message = str(error)
