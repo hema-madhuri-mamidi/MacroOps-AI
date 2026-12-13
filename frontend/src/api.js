@@ -17,6 +17,8 @@ export const getSlaPredictions = (asOf, config = {}) =>
     ...config,
     params: asOf ? { as_of: asOf } : undefined,
   })
+export const askFrontlineAssistant = (payload, config = {}) =>
+  api.post('/api/frontline/ask', payload, config)
 export const getStores = () => api.get('/api/stores')
 export const getExceptions = () => api.get('/api/exceptions')
 export const getRegionalCrossStore = (filters = {}, config = {}) => {

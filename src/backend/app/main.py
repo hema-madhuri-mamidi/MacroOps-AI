@@ -21,6 +21,12 @@ from src.backend.app.sla_prediction import (
     PROJECT_TIMEZONE,
     build_sla_risk_intelligence,
 )
+from src.backend.app.frontline_assistant import (
+    FrontlineAssistantContextUnavailableError,
+    FrontlineAssistantNotFoundError,
+    FrontlineAssistantValidationError,
+    build_frontline_context,
+)
 
 from src.backend.app.exceptions import (
     initialize_exception_store,
@@ -52,6 +58,19 @@ class SOPQuestionRequest(BaseModel):
 class CopilotAnalysisRequest(BaseModel):
     scope: Literal["network", "store", "order", "exception"]
     scope_id: str | None = None
+
+
+class FrontlineAssistantRequest(BaseModel):
+    role: Literal[
+        "picker",
+        "packer",
+        "delivery_rider",
+        "store_manager",
+        "fulfillment_manager",
+    ]
+    scope: Literal["order", "exception", "store"]
+    scope_id: str = Field(min_length=1)
+    question: str = Field(min_length=3, max_length=1000)
 
 
 app = FastAPI(
@@ -341,6 +360,58 @@ def sla_predictions(as_of: str | None = None):
         exception_records=list_exceptions(),
         as_of=_prediction_as_of(datasets, as_of),
     )
+
+
+@app.post("/api/frontline/ask")
+def frontline_ask(request: FrontlineAssistantRequest):
+    datasets = get_datasets()
+    try:
+        context = build_frontline_context(
+            role=request.role,
+            scope=request.scope,
+            scope_id=request.scope_id,
+            question=request.question,
+            datasets=datasets,
+        )
+    except FrontlineAssistantValidationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except FrontlineAssistantNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except FrontlineAssistantContextUnavailableError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Current operational context is unavailable.",
+        ) from error
+
+    explanation = explain_operational_evidence(
+        context["operational_evidence"],
+        datasets,
+        role=request.role,
+        question=request.question,
+    )
+
+    context_insufficiency = context["insufficient_context"]
+    explanation_insufficiency = explanation.get(
+        "insufficient_evidence",
+        [],
+    )
+    merged_insufficiency = [
+        *context_insufficiency,
+        *explanation_insufficiency,
+    ]
+
+    return {
+        "request_context": context["request_context"],
+        "current_exception_state": context["current_exception_state"],
+        "current_exception_records": context["current_exception_records"],
+        "data_context": context["data_context"],
+        "insufficient_context": merged_insufficiency,
+        **{
+            key: value
+            for key, value in explanation.items()
+            if key != "insufficient_evidence"
+        },
+    }
 
 
 def handle_exception_error(error: ValueError):

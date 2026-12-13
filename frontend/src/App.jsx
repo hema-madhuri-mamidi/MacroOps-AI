@@ -13,6 +13,7 @@ import {
   Eye,
   FileText,
   Gauge,
+  Handshake,
   LayoutDashboard,
   Menu,
   MessageSquareText,
@@ -53,6 +54,7 @@ import {
   submitExceptionApproval,
 } from './api'
 import CopilotPage from './components/CopilotPage'
+import FrontlineAssistantPage from './components/FrontlineAssistantPage'
 import RegionalPage from './components/RegionalPage'
 import SlaRiskPage from './components/SlaRiskPage'
 import './App.css'
@@ -67,6 +69,7 @@ const navigation = [
   { id: 'stores', label: 'Store Performance', icon: Store },
   { id: 'regional', label: 'Regional Intelligence', icon: Boxes },
   { id: 'copilot', label: 'Operational Copilot', icon: Sparkles },
+  { id: 'frontline', label: 'Frontline Assistant', icon: Handshake },
   { id: 'assistant', label: 'SOP AI Assistant', icon: Bot },
 ]
 
@@ -2389,6 +2392,7 @@ function App() {
                   exceptionsError={exceptionsError}
                 />
               )}
+              {activePage === 'frontline' && <FrontlineAssistantPage />}
               {activePage === 'assistant' && <AssistantPage />}
             </>
           )}
