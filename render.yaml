@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: macroops-ai-api
+    runtime: python
+    plan: free
+    buildCommand: >-
+      pip install -r src/backend/requirements.txt &&
+      mkdir -p "$HF_HOME" "$SOP_CHROMA_DIR" &&
+      python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2'); SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2', revision='1110a243fdf4706b3f48f1d95db1a4f5529b4d41')" &&
+      python -m src.backend.build_sop_index
+    startCommand: uvicorn src.backend.app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: HF_HOME
+        value: /opt/render/project/src/.cache/huggingface
+      - key: SOP_CHROMA_DIR
+        value: /opt/render/project/src/.render/chroma_db
+      - key: GEMINI_API_KEY
+        sync: false

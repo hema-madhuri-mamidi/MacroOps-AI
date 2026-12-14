@@ -20,7 +20,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 load_dotenv(PROJECT_ROOT / ".env")
 
-DB_DIRECTORY = PROJECT_ROOT / "data" / "operational" / "chroma_db"
+_DEFAULT_DB_DIRECTORY = PROJECT_ROOT / "data" / "operational" / "chroma_db"
+_CONFIGURED_DB_DIRECTORY = os.getenv("SOP_CHROMA_DIR", "").strip()
+DB_DIRECTORY = (
+    Path(_CONFIGURED_DB_DIRECTORY).expanduser()
+    if _CONFIGURED_DB_DIRECTORY
+    else _DEFAULT_DB_DIRECTORY
+)
 
 COLLECTION_NAME = "macroops_approved_sops"
 

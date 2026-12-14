@@ -1,4 +1,5 @@
 
+import os
 from functools import lru_cache
 import pandas as pd
 from src.backend.app.sla import get_sla_summary, get_sla_orders
@@ -81,12 +82,25 @@ app = FastAPI(
 
 
 # Allow the React frontend to communicate with this backend.
+localhost_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+configured_origins = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+if any("*" in origin for origin in configured_origins):
+    raise ValueError("ALLOWED_ORIGINS must not contain wildcard origins.")
+
+allowed_origins = list(dict.fromkeys(
+    [*localhost_origins, *configured_origins]
+))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
